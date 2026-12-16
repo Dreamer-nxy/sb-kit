@@ -110,6 +110,7 @@ def strip_bindings(cfg):
             raise ValueError("存在无对应出站的节点绑定规则")
         return {}
     guard_rules = guards(current)
+
     def normalized(r):
         obj = dict(r)
         for key in ("inbound", "rule_set"):
@@ -170,7 +171,12 @@ def prepare(config, live_meta, stage, delta=False, remove="", offline=False):
     cfg = json.loads(backup.read_text(encoding="utf-8"))
     original = copy.deepcopy(cfg)
     old = strip_bindings(cfg)
-    if old != read_addresses(live):
+    # Removing a node keeps its metadata until firewall cleanup succeeds.
+    # A retry may therefore see an already removed binding for this tag.
+    previous = read_addresses(live)
+    if remove and remove not in paths and remove not in old:
+        previous.pop(remove, None)
+    if old != previous:
         raise ValueError("现有节点出口与元数据不一致，请先核对主配置")
     apply_bindings(cfg, wanted)
     dest = stage / "config.json"

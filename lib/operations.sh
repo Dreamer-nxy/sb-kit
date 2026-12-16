@@ -64,7 +64,7 @@ apply_node_operations() (
   elif [[ -f "$stage/runtime" ]]; then
     check_batch_ports "$stage" || die "新端口不可用或无法读取监听状态"
     chown root:"$SB_GROUP" "$stage" && chmod 710 "$stage" || die "无法设置暂存目录权限"
-    prepare_node_base "$stage" "$dry" || die "无法生成节点基础配置"
+    prepare_node_base "$stage" || die "无法生成节点基础配置"
     run_as_service_user "$SB_BIN" check -c "$stage/config.json" -C "$stage/conf" >/dev/null 2>&1 ||
       die "sing-box 候选配置校验失败，原配置不变"
     status=$(systemctl show -p ActiveState --value sing-box.service) || die "无法读取服务状态"
@@ -84,7 +84,6 @@ apply_node_operations() (
   fi
   if [[ "$dry" == 1 ]]; then
     ok "预览通过，执行时将${action_text}。本次未写入节点或快照"
-    if [[ "$scope" == all ]]; then info "本机地址归属将在实际应用时校验"; fi
     return 0
   fi
 

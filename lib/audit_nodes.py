@@ -84,6 +84,17 @@ def certificate_dates(cert, key):
     return tuple(ssl.cert_time_to_seconds(fields[key]) for key in ("notBefore", "notAfter"))
 
 
+@lru_cache(maxsize=16)
+def acme_certificates(directory):
+    """Index CertMagic's shared cache once, even with many ACME nodes."""
+    latest = {}
+    for path in directory.glob("*/*/*.crt"):
+        domain = path.stem.lower()
+        if path.is_file() and (domain not in latest or path.stat().st_mtime_ns > latest[domain].stat().st_mtime_ns):
+            latest[domain] = path
+    return latest
+
+
 def certificate(meta, tls, problems, warnings, notes):
     try:
         if meta["tls_mode"].startswith("acme"):
@@ -92,11 +103,10 @@ def certificate(meta, tls, problems, warnings, notes):
             domain = meta["domain"].lower()
             if domain != tls.get("server_name", "").lower() or domain not in provider.get("domain", []):
                 problems.append("ACME 域名与元数据不一致")
-            matches = [path for path in directory.glob("*/*/*.crt") if path.stem.lower() == domain]
-            if not matches:
+            cert = acme_certificates(directory).get(domain)
+            if not cert:
                 problems.append("未找到本地 ACME 证书，请检查签发状态")
                 return
-            cert = max(matches, key=lambda p: p.stat().st_mtime_ns)
             key = cert.with_suffix(".key")
         else:
             cert, key = Path(tls["certificate_path"]), Path(tls["key_path"])
@@ -146,7 +156,7 @@ def inspect_node(meta, inbound, listeners, outbound, problems, warnings, notes, 
     address = ipaddress.ip_address(inbound["listen"])
     if meta.get("listen_ip") and address != ipaddress.ip_address(meta["listen_ip"]):
         problems.append("监听 IP 与元数据不一致")
-    if (meta.get("outbound_ip") or "") != outbound.get(tag, ""):
+    if (bindings.address(meta["outbound_ip"]) if meta.get("outbound_ip") else "") != outbound.get(tag, ""):
         problems.append("出口绑定与元数据不一致")
     if listeners is None:
         problems.append("无法核实监听")
@@ -192,6 +202,8 @@ def inspect_node(meta, inbound, listeners, outbound, problems, warnings, notes, 
 
 
 def audit(root, log_dir, pid, probe=False):
+    acme_certificates.cache_clear()
+    certificate_dates.cache_clear()
     failed = 0
     try:
         snapshot = subprocess.check_output(["ss", "-H", "-lntup"], text=True, timeout=10,

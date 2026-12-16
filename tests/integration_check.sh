@@ -82,4 +82,5 @@ if [[ "${SB_CHECK_CN_RULES:-1}" != "0" ]]; then
     --cn-mode on --rules-dir "$R" --allow-file "$ALLOW" --block-file "$BLOCK"
   "$SB_BIN" check -c "${WORK}/config-cn-on.json" -C "$C"
 fi
+python3 -B "$ROOT/tests/local_bindings.py" "$SB_BIN"
 echo "== sing-box ${SB_VER}: OK"

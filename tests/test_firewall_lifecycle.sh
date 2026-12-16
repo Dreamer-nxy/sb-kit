@@ -9,6 +9,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 export LIB_DIR="$ROOT/lib"
 SB_DIR="$WORK/etc"
+export SB_CONFIG="$SB_DIR/config.json"
 SB_CONF_DIR="$SB_DIR/conf"
 SB_META_DIR="$SB_DIR/meta"
 SB_STATE_DIR="$WORK/state"

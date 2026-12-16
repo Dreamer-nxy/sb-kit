@@ -138,6 +138,23 @@ echo "TLSv1.3 Verify return code: 0 (ok)"
         self.assertIn("出口绑定", result)
         self.assertNotIn("private.example", result)
 
+    @unittest.skipUnless(shutil.which("openssl"), "certificate tool unavailable")
+    def test_acme_cache_valid_and_local_exposure_warnings(self):
+        self.node("anytls", domain="node.example")
+        cert, key, _ = config_gen.generate_self_signed_cert(self.root)
+        cache = self.root / "acme/certificates/issuer/node.example"
+        cache.mkdir(parents=True)
+        shutil.copyfile(cert, cache / "node.example.crt")
+        shutil.copyfile(key, cache / "node.example.key")
+        self.snapshot = socket_row("tcp", "*", 42100)
+        result = self.run_audit()
+        self.assertIn("证书剩余", result)
+        self.snapshot += socket_row("tcp", "0.0.0.0", 2053, 7)
+        self.snapshot += socket_row("tcp", "0.0.0.0", 5201, 8).replace("sing-box", "iperf3")
+        result = self.run_audit(1)
+        self.assertIn("面板端口", result)
+        self.assertIn("iperf3", result)
+
     def test_shell_aggregates_errors_without_stopping_early(self):
         self.node()
         (self.root / "sockets").write_text(socket_row("tcp", "*", 42100))

@@ -231,10 +231,12 @@ cmd_domain_list allow example.cn
 : >"$work/restarts"; : >"$work/urls"
 printf '\n' >>"$SB_CONFIG"
 cp "$SB_CONFIG" "$work/config.before"
+original_rules=$(identity "$SB_RULES_DIR")
 cmd_domain_list allow example.cn
 cmd_route on
 cmd_route update --quiet
 cmp "$work/config.before" "$SB_CONFIG"
+[[ $(identity "$SB_RULES_DIR") == "$original_rules" ]] || fail "unchanged route directory republished"
 [[ ! -s "$work/restarts" && ! -s "$work/urls" ]] || fail "unchanged route re-downloaded or restarted"
 echo "$sha_c" >"$work/upstream"  # different revision, same SRS bytes
 cmd_route update --quiet

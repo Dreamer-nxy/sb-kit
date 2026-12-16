@@ -795,6 +795,15 @@ ensure_base_config() (
     warn "暂存期间出现外部基础配置，请检查后重试"; return 1
   fi
   check_route_ownership "$mode" "$list" || return 1
+  # Keep the live directory and all its inodes for a true no-op. The manifest
+  # covers state and managed lists, including metadata-only revision updates.
+  if [[ "$config_changed" == 0 && "$rules_changed" == 0 && "$timer_change" == 0 ]] &&
+     cmp -s "$stage/rules/.sb-kit-route-files.json" "$SB_RULES_DIR/.sb-kit-route-files.json" &&
+     cmp -s "$stage/rules/$state" "$SB_RULES_DIR/$state" &&
+     { [[ -z "$list" ]] || cmp -s "$stage/rules/$list" "$SB_RULES_DIR/$list"; }; then
+    if [[ "$quiet" != 1 ]]; then ok "路由配置与规则未变化，无需重启"; fi
+    return 0
+  fi
   if systemctl is-active --quiet sing-box 2>/dev/null; then was_active=1; fi
   echo 'sb-kit route transaction v1' >"$stage/.owner" || return 1
   mv "$stage" "$pending" || return 1
@@ -1359,7 +1368,7 @@ cmd_add() {
 
   require_supported_protocol "$proto"
   if [[ -n "$bind_ip" ]]; then
-    [[ -z "$listen_ip$outbound_ip" && ( -z "$ip" || "$ip" == "$bind_ip" ) ]] ||
+    [[ -z "$listen_ip$outbound_ip$ip" ]] ||
       die "--bind-ip 不能与独立地址参数混用"
     ip="$bind_ip"; listen_ip="$bind_ip"; outbound_ip="$bind_ip"
   fi
@@ -1490,6 +1499,9 @@ cmd_add() {
     conf_dir="${out_dir}/conf"
     meta_dir="${out_dir}/meta"
     state_dir="${out_dir}/state"
+    if [[ -n "$outbound_ip" && -e "$out_dir/config.json" && ! -f "$out_dir/.sbkit-preview" ]]; then
+      die "保留已有的 config.json，请选择新的预览目录"
+    fi
     mkdir -p "$conf_dir" "$meta_dir" "$state_dir"
   else
     require_unused_node_tag "${proto}-${port}"
@@ -1534,9 +1546,6 @@ cmd_add() {
 
   if [[ "$generate_only" -eq 1 ]]; then
     if [[ -n "$outbound_ip" || -f "$out_dir/.sbkit-preview" ]]; then
-      if [[ -e "$out_dir/config.json" && ! -f "$out_dir/.sbkit-preview" ]]; then
-        die "保留已有的 config.json，请选择新的预览目录"
-      fi
       touch "$out_dir/.sbkit-preview"
       python3 "$LIB_DIR/config_gen.py" base-config --out "$out_dir/config.json" --meta-dir "$meta_dir" ||
         die "无法生成预览的出口配置"
@@ -1802,6 +1811,7 @@ cmd_del() {
 
   valid_node_name "$target" || die "节点标识无效"
   local conf_file="${SB_CONF_DIR}/${target}.json"
+  [[ ! -L "$conf_file" && ! -L "$SB_META_DIR/$target.json" ]] || die "节点文件为符号链接，已保留"
   [[ -f "$conf_file" || -f "${SB_META_DIR}/${target}.json" ]] || die "找不到节点: ${target}"
 
   local stage was_active=0 stopped=0
@@ -1876,7 +1886,7 @@ cmd_route() {
       [[ $# -eq 0 ]] || die "用法: sb cn"
       need_root
       local mode state_file allow_file block_file st_out gs_sha updated
-      local allow_cnt=0 block_cnt=0 integrity="" timer_state="" status_rc=0
+      local allow_cnt=0 block_cnt=0 integrity="" integrity_ok=1 timer_state="" status_rc=0
       mode=$(current_cn_mode) || return 1
       state_file="${SB_RULES_DIR}/${SB_ROUTE_STATE_NAME}"
       allow_file="${SB_RULES_DIR}/${SB_ALLOW_LIST_NAME}"
@@ -1895,11 +1905,13 @@ cmd_route() {
         block_cnt=$(python3 "${LIB_DIR}/config_gen.py" route-domains --file "$block_file" list 2>/dev/null | wc -l | tr -d '[:space:]') || { block_cnt='格式有误'; status_rc=1; }
       fi
       if [[ "$mode" == "on" ]]; then
-        integrity=$(route_file_action integrity) || status_rc=1
+        integrity=$(route_file_action integrity) || { integrity_ok=0; status_rc=1; }
         timer_state=$(route_timer_status) || { timer_state="查询失败"; status_rc=1; }
         info "回国阻断配置: 已开启（v2fly 域名分类 + 显式补充）"
         printf '  本地规则: %s\n' "${integrity:-无法核实，请检查规则归属清单}"
-        if [[ "${gs_sha:-}" =~ ^[0-9a-f]{40}$ ]]; then
+        if [[ "$integrity_ok" == 0 ]]; then
+          printf '  规则集版本记录: %s（本地文件校验未通过）\n' "${gs_sha:-未知}"
+        elif [[ "${gs_sha:-}" =~ ^[0-9a-f]{40}$ ]]; then
           printf '  规则集版本: geosite=%s（已固定） | 更新时间: %s\n' "$gs_sha" "${updated:-未知}"
         else
           printf '  规则集版本: %s（旧版或缺失记录，未经固定） | 更新时间: %s\n' "${gs_sha:-未知}" "${updated:-未知}"
@@ -2068,9 +2080,9 @@ except (ValueError, OSError, subprocess.SubprocessError) as exc:
     sys.exit(f"无法使用指定的绑定地址。{exc}")
 PY
     ) || return 1
-  elif [[ -z "$ip" ]]; then
-    ip=$(detect_public_ip) || return 1
-    python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "$ip" 2>/dev/null ||
+  else
+    [[ -n "$ip" ]] || ip=$(detect_public_ip) || return 1
+    python3 -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from bindings import address; address(sys.argv[2])' "$LIB_DIR" "$ip" 2>/dev/null ||
       die "未获取到有效的公网 IP，请使用 --ip <IP> 显式指定"
   fi
   stage_singbox_binary "$sb_ver"

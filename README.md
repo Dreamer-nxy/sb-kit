@@ -81,20 +81,20 @@ sb nodes
 ]
 ```
 
-将计划保存为 `nodes.json`。先预览，再确认执行。每次批量应用或恢复有变更时会自动保存变更前的节点快照。
+将计划保存为 `nodes.json`。先预览，再确认执行。每次批量应用或恢复有变更时会自动保存变更前的节点快照。恢复前请将变量 `ID` 设为列表中要恢复的快照编号。
 
 ```bash
 sb batch nodes.json --dry-run
 sb batch nodes.json
 sb snapshot save
 sb snapshot list
-sb snapshot restore <快照ID> --dry-run
-sb snapshot restore <快照ID>
+sb snapshot restore "$ID" --dry-run
+sb snapshot restore "$ID"
 ```
 
 - `add` 使用完整协议名，需提供端口和 `bind_ip`，或 `ip` 搭配可选的 `listen_ip`、`outbound_ip`。支持 `remark`、`country`。VLESS-REALITY 须指定 `sni`，Hy2、AnyTLS 和 Naive 须提供 `domain`。自签、自备证书、DNS-01 和防火墙设置使用单节点命令。
 - `change` 按 `tag` 修改端口、地址或备注。传空字符串清除 `listen_ip` 或 `outbound_ip`。白名单或端口跳跃节点仅可批量修改备注，恢复快照也不能覆盖不同的防火墙策略。
-- 全批统一校验。运行中有实际运行配置变更时正常重启最多一次，删除最后一个节点时停服。原本停服的批量操作保持停服。预览不会切换配置，正式应用时仍会检查地址是否在本机。失败回滚可能需要额外重启。
+- 全批统一校验。运行中有实际运行配置变更时正常重启最多一次，删除最后一个节点时停服。原本停服的批量操作保持停服。预览不会切换配置，预览和应用都会检查新增绑定地址是否在本机。失败回滚可能需要额外重启。
 - 快照目录为 `/var/backups/sb-kit/snapshots/`，目录权限 0700，文件权限 0600。**快照含节点凭据**，请妥善保管。快照仅保存托管节点配置和元数据，恢复时按当前基础策略重建绑定。外部证书、私钥文件、规则库和系统设置需要另行备份。卸载后快照仍保留。
 
 ## 维护与巡检

@@ -15,10 +15,10 @@ Protocols:
 from __future__ import annotations
 
 import argparse
-import contextlib
-import io
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
