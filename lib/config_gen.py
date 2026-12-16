@@ -15,6 +15,8 @@ Protocols:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import base64
 import hashlib
 import json
@@ -32,6 +34,10 @@ import uuid
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+
+sys.dont_write_bytecode = True
+import bindings
 
 
 PROTO_LABELS = {
@@ -736,7 +742,11 @@ def cmd_base_config(args: argparse.Namespace) -> int:
                 "route": {"rules": list(BASE_RULES), "final": "direct"},
             }
             live_dir = Path(args.rules_dir or ".")
+        bound = bindings.strip_bindings(cfg)
         merge_cn_policy(cfg, args, live_dir)
+        if args.meta_dir:
+            bound = bindings.read_addresses(bindings.node_map(Path(args.meta_dir)))
+        bindings.apply_bindings(cfg, bound)
         atomic_write_json(Path(args.out), cfg, mode=0o640)
     except (ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -916,7 +926,7 @@ def format_uri(meta: Dict[str, Any]) -> Tuple[str, List[str]]:
         host = format_host_for_uri(ip)
         user = urllib.parse.quote(meta["username"], safe="")
         pw = urllib.parse.quote(meta["password"], safe="")
-        fp_line = f"{ip}:{port}:{meta['username']}:{meta['password']}"
+        fp_line = f"{host}:{port}:{meta['username']}:{meta['password']}"
         extras.append(f"BROWSER={fp_line}")
         return f"socks5://{user}:{pw}@{host}:{port}#{remark}", extras
 
@@ -944,7 +954,16 @@ def build_inbound_and_meta(
     remark: str = "",
     existing_meta: Optional[Dict[str, Any]] = None,
     rotate_creds: bool = False,
+    listen_ip: str = "",
+    outbound_ip: str = "",
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("无效端口")
+    ip = bindings.address(ip)
+    if listen_ip:
+        listen_ip = bindings.address(listen_ip, listen=True)
+    if outbound_ip:
+        outbound_ip = bindings.address(outbound_ip)
     tag = f"{proto}-{port}"
     cc = (country or "VPS").upper()
     default_remark = f"{cc}-{PROTO_LABELS.get(proto, proto)}-{port}"
@@ -1191,6 +1210,10 @@ def build_inbound_and_meta(
     else:
         raise ValueError(f"Unsupported protocol: {proto}")
 
+    if listen_ip:
+        inbound["listen"] = meta["listen_ip"] = listen_ip
+    if outbound_ip:
+        meta["outbound_ip"] = outbound_ip
     return tag, {"inbounds": [inbound]}, meta
 
 
@@ -1206,6 +1229,8 @@ def cmd_add(args: argparse.Namespace) -> int:
             proto=args.proto,
             port=args.port,
             ip=args.ip,
+            listen_ip=args.listen_ip,
+            outbound_ip=args.outbound_ip,
             country=args.country,
             sb_ver=args.sb_ver,
             state_dir=Path(args.state_dir),
@@ -1270,6 +1295,9 @@ def rebuild_from_meta(
     whitelist: Optional[str] = None,
     clear_whitelist: bool = False,
     rotate_creds: bool = False,
+    ip: Optional[str] = None,
+    listen_ip: Optional[str] = None,
+    outbound_ip: Optional[str] = None,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     old_tag = old_meta["tag"]
     token = (
@@ -1290,27 +1318,48 @@ def rebuild_from_meta(
     new_masquerade = (
         masquerade if masquerade is not None else old_meta.get("masquerade", "")
     )
-    return build_inbound_and_meta(
+    conf_path = conf_dir / f"{old_tag}.json"
+    observed = None
+    if conf_path.is_file():
+        observed = json.loads(conf_path.read_text(encoding="utf-8"))
+        entries = observed.get("inbounds", []) if isinstance(observed, dict) else []
+        if (len(entries) != 1 or not isinstance(entries[0], dict)
+                or entries[0].get("tag") != old_tag or entries[0].get("listen_port") != old_meta["port"]):
+            raise ValueError(f"{old_tag} 入站与节点元数据不符，保留原件")
+        if listen_ip is None:
+            # Preserve custom listeners from previous releases, including IPv4-only wildcard.
+            actual = entries[0].get("listen", "::")
+            listen_ip = "" if actual == "::" and not old_meta.get("listen_ip") else actual
+    common = dict(
         proto=old_meta["proto"],
-        port=port or int(old_meta["port"]),
-        ip=old_meta["ip"],
         country=old_meta.get("country", "VPS"),
-        sb_ver=sb_ver or old_meta.get("sb_ver", "1.14.4"),
         state_dir=state_dir,
         sb_bin=sb_bin,
-        sni=sni or old_meta.get("sni", ""),
-        domain=domain or old_meta.get("domain", ""),
         cert=old_meta.get("cert", ""),
         key=old_meta.get("key", ""),
         email=old_meta.get("email", ""),
-        cf_token=token,
         self_signed=(old_meta.get("tls_mode") == "self-signed"),
-        hop_range=new_hop_range,
-        masquerade=new_masquerade,
-        whitelist=new_whitelist,
-        remark=remark,
         existing_meta=old_meta,
-        rotate_creds=rotate_creds,
+    )
+    if observed is not None:
+        # Compare against the original version first, before key rotation or ACME migration.
+        _, expected, _ = build_inbound_and_meta(
+            **common, port=old_meta["port"], ip=old_meta["ip"],
+            listen_ip=entries[0].get("listen", "::"),
+            sb_ver=old_meta.get("sb_ver", "1.14.4"), sni=old_meta.get("sni", ""),
+            domain=old_meta.get("domain", ""), cf_token=old_meta.get("cf_token") or token,
+            hop_range=old_meta.get("hop_range", ""), masquerade=old_meta.get("masquerade", ""),
+            whitelist=old_meta.get("whitelist", ""),
+        )
+        if expected != observed:
+            raise ValueError(f"{old_tag} 包含未识别的手工配置，已中止以免覆盖，请先核对入站文件")
+    return build_inbound_and_meta(
+        **common, port=port or old_meta["port"], ip=old_meta["ip"] if ip is None else ip,
+        listen_ip=old_meta.get("listen_ip", "") if listen_ip is None else listen_ip,
+        outbound_ip=old_meta.get("outbound_ip", "") if outbound_ip is None else outbound_ip,
+        sb_ver=sb_ver or old_meta.get("sb_ver", "1.14.4"), sni=sni or old_meta.get("sni", ""),
+        domain=domain or old_meta.get("domain", ""), cf_token=token, hop_range=new_hop_range,
+        masquerade=new_masquerade, whitelist=new_whitelist, remark=remark, rotate_creds=rotate_creds,
     )
 
 
@@ -1325,6 +1374,11 @@ def read_node_meta(path: Path) -> Dict[str, Any]:
     if path.stem != meta.get("tag") or path.stem != f"{proto}-{port}":
         raise ValueError("metadata filename, tag and protocol/port disagree")
 
+    for field in ("listen_ip", "outbound_ip"):
+        if field in meta:
+            bindings.address(meta[field], listen=field == "listen_ip")
+    if proto == "ss2022" and not meta.get("method"):
+        raise ValueError("missing cipher method")
     required = ["ip"]
     if proto == "vless-reality":
         required.extend(["uuid", "private_key", "public_key", "short_id", "sni"])
@@ -1357,6 +1411,20 @@ def cmd_modify(args: argparse.Namespace) -> int:
     conf_dir = Path(args.conf_dir)
     try:
         old_meta = read_node_meta(meta_path)
+        if args.metadata_only:
+            new_meta = dict(old_meta)
+            if args.remark:
+                new_meta["remark"] = args.remark
+            if args.ip is not None:
+                new_meta["ip"] = bindings.address(args.ip)
+            uri, extras = format_uri(new_meta)
+            if old_meta != new_meta:
+                atomic_write_json(meta_path, new_meta, 0o600)
+            print(f"TAG={args.tag}")
+            print(f"URI={uri}")
+            for line in extras:
+                print(line)
+            return 0
         target_tag = f"{old_meta['proto']}-{args.port or old_meta['port']}"
         new_conf = conf_dir / f"{target_tag}.json"
         new_meta_path = meta_path.parent / f"{target_tag}.json"
@@ -1368,7 +1436,8 @@ def cmd_modify(args: argparse.Namespace) -> int:
             state_dir=Path(args.state_dir),
             sb_ver=args.sb_ver,
             sb_bin=args.sb_bin,
-            port=args.port,
+            port=args.port, ip=args.ip,
+            listen_ip=args.listen_ip, outbound_ip=args.outbound_ip,
             sni=args.sni,
             domain=args.domain,
             cf_token=args.cf_token or "",
@@ -1451,11 +1520,18 @@ def load_all_meta(meta_dir: Path) -> List[Dict[str, Any]]:
     if not meta_dir.is_dir():
         return []
     items: List[Dict[str, Any]] = []
+    errors = []
     for p in sorted(meta_dir.glob("*.json")):
         try:
-            items.append(json.loads(p.read_text(encoding="utf-8")))
-        except Exception:
-            continue
+            if p.is_symlink():
+                raise ValueError("metadata symlink")
+            record = read_node_meta(p)
+            format_uri(record)
+            items.append(record)
+        except (OSError, KeyError, TypeError, ValueError, AttributeError):
+            errors.append(p.name)
+    if errors:
+        raise ValueError(f"元数据异常 {', '.join(errors)}，有效 {len(items)} 份，未输出部分结果")
     return items
 
 
@@ -1563,6 +1639,7 @@ def main() -> int:
 
     p_base = sub.add_parser("base-config")
     p_base.add_argument("--out", required=True)
+    p_base.add_argument("--meta-dir")
     p_base.add_argument("--log-file", default="/var/log/sing-box/error.log")
     p_base.add_argument("--log-level", default="error")
     p_base.add_argument("--cn-srs", default="")
@@ -1600,6 +1677,8 @@ def main() -> int:
     p_add.add_argument("--proto", required=True, choices=list(PROTO_LABELS.keys()))
     p_add.add_argument("--port", required=True, type=int)
     p_add.add_argument("--ip", required=True)
+    p_add.add_argument("--listen-ip", default="")
+    p_add.add_argument("--outbound-ip", default="")
     p_add.add_argument("--country", default="VPS")
     p_add.add_argument("--conf-dir", required=True)
     p_add.add_argument("--meta-dir", required=True)
@@ -1627,6 +1706,10 @@ def main() -> int:
     p_mod.add_argument("--sb-ver", default="")
     p_mod.add_argument("--sb-bin", default="")
     p_mod.add_argument("--port", type=int, default=0)
+    p_mod.add_argument("--ip")
+    p_mod.add_argument("--listen-ip")
+    p_mod.add_argument("--outbound-ip")
+    p_mod.add_argument("--metadata-only", action="store_true")
     p_mod.add_argument("--sni", default="")
     p_mod.add_argument("--domain", default="")
     p_mod.add_argument("--cf-token", default="")
@@ -1637,6 +1720,10 @@ def main() -> int:
     p_mod.add_argument("--whitelist", default=None)
     p_mod.add_argument("--clear-whitelist", action="store_true")
     p_mod.add_argument("--rotate-creds", action="store_true")
+
+    p_nodes = sub.add_parser("nodes")
+    p_nodes.add_argument("--meta-dir", required=True)
+    p_nodes.add_argument("--conf-dir", required=True)
 
     p_links = sub.add_parser("links")
     p_links.add_argument("--meta-dir", required=True)
@@ -1656,7 +1743,7 @@ def main() -> int:
 
     args = parser.parse_args()
     # Secrets may be passed via environment to keep them out of `ps` / shell history.
-    if hasattr(args, "cf_token") and not args.cf_token:
+    if args.cmd == "add" and not args.cf_token:
         args.cf_token = os.environ.get("SB_CF_TOKEN", "")
     if args.cmd == "base-config":
         return cmd_base_config(args)
@@ -1672,10 +1759,33 @@ def main() -> int:
         return cmd_add(args)
     if args.cmd == "modify":
         return cmd_modify(args)
-    if args.cmd == "links":
-        return cmd_links(args)
-    if args.cmd == "yaml":
-        return cmd_yaml(args)
+    if args.cmd == "nodes":
+        try:
+            items = load_all_meta(Path(args.meta_dir))
+            print("节点\t分享地址\t配置监听地址\t配置出口地址")
+            for record in items:
+                tag = record["tag"]
+                source = Path(args.conf_dir) / f"{tag}.json"
+                conf = read_base(source)
+                inbound = conf["inbounds"][0]
+                if inbound["tag"] != tag:
+                    raise ValueError(f"{tag} 与入站标识不符")
+                print(tag, record.get("domain") or record["ip"], inbound.get("listen", "::"),
+                      record.get("outbound_ip") or "系统默认", sep="\t")
+            return 0
+        except (OSError, KeyError, ValueError, TypeError, AttributeError, IndexError) as exc:
+            print(f"节点清单不完整，{exc}", file=sys.stderr)
+            return 1
+    if args.cmd in ("links", "yaml"):
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cmd_links(args) if args.cmd == "links" else cmd_yaml(args)
+            sys.stdout.write(buf.getvalue())
+            return rc
+        except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            print(f"导出失败，{exc}", file=sys.stderr)
+            return 1
     if args.cmd == "regen":
         return cmd_regen(args)
     if args.cmd == "normalize-ips":

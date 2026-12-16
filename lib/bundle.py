@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 
-REQUIRED = {"audit.sh", "bundle.py", "config_gen.py", "managed_files.py", "route_ownership.py", "route_transaction.py", "sni_probe.py"}
+REQUIRED = {"audit.sh", "audit_nodes.py", "bindings.py", "operations.py", "operations.sh", "bundle.py", "config_gen.py", "managed_files.py", "route_ownership.py", "route_transaction.py", "sni_probe.py"}
 VERSION_LINE = re.compile(rb'^SBKIT_VERSION="([0-9][0-9A-Za-z.+_-]*)"$', re.MULTILINE)
 RELEASE_LINK = re.compile(r"releases/([a-f0-9]{64})/VERSION\Z")
 COMPONENT = re.compile(r"[A-Za-z0-9_.-]+\.(?:py|sh)\Z")

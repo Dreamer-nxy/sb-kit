@@ -11,7 +11,7 @@ trap 'rm -rf -- "$work"' EXIT
 fixtures() {
   SB_DIR="$work/config"; SB_RULES_DIR="$SB_DIR/rules"; SB_CONFIG="$SB_DIR/config.json"
   SB_CONF_DIR="$SB_DIR/conf"; SB_BIN="$work/core"; SB_LOG_DIR="$work/logs"; SB_UNIT="$work/units/sing-box.service"
-  SB_CTL_DST="$work/bin/sbctl"; SB_GROUP=$(id -gn)
+  SB_CTL_DST="$work/bin/sb"; SB_LIB_DST="$work/lib"; SB_GROUP=$(id -gn)
   mkdir -p "$SB_DIR" "$SB_RULES_DIR/foreign" "$SB_CONF_DIR" "$work/units"
   printf 'sb-kit-v1\nfresh\n' >"$SB_DIR/.managed-by-sb-kit"
   echo keep >"$SB_RULES_DIR/foreign/data"
@@ -28,12 +28,13 @@ chown() { :; }
 run_as_service_user() { "$@"; }
 sha_a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 sha_b=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+sha_c=cccccccccccccccccccccccccccccccccccccccc
 echo "$sha_a" >"$work/upstream"
 curl() { cat "$work/upstream"; }
 download_release_file() {
   case "$1" in
     *"/$sha_a/"*) printf '%s' "$sha_a" >"$2" ;;
-    *"/$sha_b/"*) printf '%s' "$sha_b" >"$2" ;;
+    *"/$sha_b/"*|*"/$sha_c/"*) printf '%s' "$sha_b" >"$2" ;;
     *) return 1 ;;
   esac
   printf '%s\n' "$1" >>"$work/urls"
@@ -54,7 +55,11 @@ systemctl() {
       if [[ -f "$work/fail-disable" ]]; then rm "$work/fail-disable"; return 1; fi ;;
     stop) rm -f "$work/$unit.active" ;;
     start) touch "$work/$unit.active" ;;
-    show|daemon-reload) : ;;
+    show)
+      if [[ "$2" == sbkit-rules-update.timer ]]; then
+        printf '%s\n' LoadState=loaded ActiveState=active UnitFileState=enabled
+      fi ;;
+    daemon-reload) [[ ! -e "$work/fail-reload" ]] ;;
     *) fail "unexpected systemctl $*" ;;
   esac
 }
@@ -196,4 +201,92 @@ rm -r "$work/units/$tmr.d"
 acquire_lock
 [[ ! -e "$work/units/$tmr" && ! -e "$work/$tmr.active" && ! -e "$SB_DIR/.sb-kit-route.pending" ]] ||
   fail "timer recovery could not be retried"
+
+# A manually edited config during interrupted recovery must survive the next write lock.
+pending="$SB_DIR/.sb-kit-route.pending"
+cp "$SB_CONFIG" "$work/config.before"
+touch "$work/fail-enable" "$work/fail-restore"
+if cmd_route on; then fail "simulated restore failure hidden"; fi
+rm "$work/fail-restore"
+cmp "$pending/live.json" "$SB_CONFIG"
+printf '{"log":{"level":"warn"}}\n' >"$SB_CONFIG"
+cp "$SB_CONFIG" "$work/operator-edit"
+if acquire_lock; then fail "auto-recovery accepted an operator edit"; fi
+cmp "$work/operator-edit" "$SB_CONFIG"
+cmp "$work/config.before" "$pending/backup/config.json"
+cp "$pending/live.json" "$SB_CONFIG"
+acquire_lock
+cmp "$work/config.before" "$SB_CONFIG"
+[[ ! -e "$pending" ]] || fail "recovery still blocked after edit reconciled"
+
+# With an active service, metadata-only updates must never restart the core.
+touch "$work/sing-box.active"
+: >"$work/restarts"
+cmd_domain_list block example.org
+[[ ! -s "$work/restarts" ]] || fail "inactive policy list edit restarted the service"
+cmd_route on
+[[ $(wc -l <"$work/restarts") -eq 1 ]] || fail "enabling a policy did not restart once"
+cmd_domain_list allow example.cn
+[[ $(wc -l <"$work/restarts") -eq 2 ]] || fail "new active list entry did not restart once"
+: >"$work/restarts"; : >"$work/urls"
+printf '\n' >>"$SB_CONFIG"
+cp "$SB_CONFIG" "$work/config.before"
+cmd_domain_list allow example.cn
+cmd_route on
+cmd_route update --quiet
+cmp "$work/config.before" "$SB_CONFIG"
+[[ ! -s "$work/restarts" && ! -s "$work/urls" ]] || fail "unchanged route re-downloaded or restarted"
+echo "$sha_c" >"$work/upstream"  # different revision, same SRS bytes
+cmd_route update --quiet
+[[ $(wc -l <"$work/urls") -eq 21 && ! -s "$work/restarts" ]] || fail "identical new batch caused restart"
+[[ $(cmd_route) == *"$sha_c"* ]] || fail "metadata-only revision not recorded"
+
+# Status checks the local inventory and saved digests, not the planned file count.
+sample="$SB_RULES_DIR/geosite-category-netdisk-cn.srs"
+echo edited >"$sample"
+if cmd_route >"$work/status" 2>"$work/status.error"; then fail "changed rule reported healthy"; fi
+grep -q '20/21' "$work/status" && grep -q 'geosite-category-netdisk-cn.srs' "$work/status.error" || fail "missing mismatch detail"
+if cmd_route update --quiet; then fail "manual rule overwritten"; fi
+[[ $(cat "$sample") == edited ]] || fail "changed rule lost"
+rm "$sample"
+if cmd_route >"$work/status" 2>"$work/status.error"; then fail "missing rule reported healthy"; fi
+grep -q '20/21' "$work/status" || fail "missing rule count"
+: >"$work/urls"
+cmd_route update --quiet
+[[ $(wc -l <"$work/urls") -eq 21 && $(wc -l <"$work/restarts") -eq 1 ]] || fail "incomplete batch reused"
+[[ $(cmd_route) == *'21/21'* ]] || fail "complete batch not verified"
+
+# A v0.3.1 updater can be migrated without changing timer state, policy or listeners.
+svc=sbkit-rules-update.service
+unit="$work/units/$svc"
+receipt="$SB_RULES_DIR/.sb-kit-route-files.json"
+python3 - "$unit" "$receipt" "$SB_CTL_DST" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+service, receipt, cli = map(Path, sys.argv[1:])
+service.write_text(service.read_text().replace(f"{cli} cn update", f"{cli.with_name('sbctl')} route update"))
+data = json.loads(receipt.read_text())
+data["files"][service.name] = hashlib.sha256(service.read_bytes()).hexdigest()
+receipt.write_text(json.dumps(data))
+PY
+cp "$unit" "$work/old-updater"
+cp "$SB_CONFIG" "$work/config.before"
+: >"$work/restarts"
+rm "$work/$tmr.active"
+id() { echo 0; }
+echo "# operator" >>"$unit"
+if (check_cli_name); then fail "edited old service accepted"; fi
+cp "$work/old-updater" "$unit"
+mkdir "$unit.d"; touch "$unit.d/override.conf"
+if (check_cli_name); then fail "external drop-in accepted"; fi
+rm "$unit.d/override.conf"; rmdir "$unit.d"
+touch "$work/fail-reload"
+if (install_self 1 "$repo"); then fail "reload failure hidden"; fi
+grep -Fxq "ExecStart=$SB_CTL_DST cn update --quiet" "$unit" || fail "updater was not staged"
+rm "$work/fail-reload"
+install_self 1 "$repo"
+route_unit_owned "$svc" || fail "updater receipt not repaired"
+cmp "$work/config.before" "$SB_CONFIG"
+[[ -x "$SB_CTL_DST" && ! -s "$work/restarts" && -e "$work/$tmr.enabled" && ! -e "$work/$tmr.active" ]] ||
+  fail "sync changed listener or timer state"
 echo "route transaction OK"

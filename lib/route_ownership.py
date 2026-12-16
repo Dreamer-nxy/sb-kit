@@ -195,6 +195,66 @@ def write_receipts(candidate, entries, originals):
         tmp.unlink(missing_ok=True)
 
 
+def report_integrity(rules, entries):
+    # A legacy receipt computed from the current file is not evidence that the
+    # file still belongs to the recorded revision.
+    recorded = (rules / MANIFEST).is_file()
+    valid = 0
+    errors = []
+    for name in [name for _, name in PLAN] + [STATE]:
+        path = rules / name
+        actual = digest(path)
+        if not actual or not path.stat().st_size:
+            errors.append(f"{name} 缺失、为空或非普通文件")
+        elif not recorded or name not in entries:
+            errors.append(f"{name} 无校验记录")
+        elif actual != entries[name]:
+            errors.append(f"{name} 校验不符")
+        elif name != STATE:
+            valid += 1
+    print(f"{valid}/{len(PLAN)} 份规则文件通过校验")
+    if errors:
+        print("规则完整性异常: " + "、".join(errors), file=sys.stderr)
+    return not errors
+
+
+def migrate_updater(step, rules, units, cli, entries, originals):
+    """Migrate only the exact v0.3.1 service and its receipt. Leave timer state alone."""
+    service = units / SERVICE
+    old_command = f"{Path(cli).with_name('sbctl')} route update --quiet".encode()
+    new = unit_files(cli)
+    previous = new[SERVICE].replace(f"{cli} cn update --quiet".encode(), old_command)
+    old_sha = hashlib.sha256(previous).hexdigest()
+    new_sha = hashlib.sha256(new[SERVICE]).hexdigest()
+    timer_sha = hashlib.sha256(new[TIMER]).hexdigest()
+    if step == "check" and entries.get(SERVICE) != old_sha:
+        if service.is_file() and old_command in service.read_bytes():
+            raise ValueError(f"旧周更服务缺少匹配的托管记录，已保留: {service}")
+        print("none")
+        return
+    # Keep the old receipt through daemon-reload. If sync is interrupted after
+    # writing the new service, the exact new bytes are safe to resume from.
+    actual = digest(service)
+    if (not (rules / MANIFEST).is_file() or entries.get(SERVICE) != old_sha
+            or actual not in (old_sha, new_sha) or entries.get(TIMER) != timer_sha
+            or digest(units / TIMER) != timer_sha):
+        raise ValueError("旧周更服务或定时器归属不明或已被修改，保留原文件")
+    if step == "check":
+        print("migrate")
+    elif step == "write":
+        if actual == old_sha:
+            with tempfile.TemporaryDirectory(dir=units, prefix=".sbkit-update-") as tmp:
+                staged = Path(tmp) / SERVICE
+                staged.write_bytes(new[SERVICE])
+                staged.chmod(0o644)
+                os.replace(staged, service)
+    elif step == "finish" and actual == new_sha:
+        entries[SERVICE] = new_sha
+        write_receipts(rules, entries, originals)
+    else:
+        raise ValueError("周更服务迁移未完成，请重新同步")
+
+
 def apply(action, config, rules, units, cli, backups, args):
     if rules.is_symlink():
         raise ValueError(f"规则目录是符号链接: {rules}")
@@ -211,6 +271,10 @@ def apply(action, config, rules, units, cli, backups, args):
             raise
         print(f"保留规则目录中的文件: {exc}", file=sys.stderr)
         return
+    if action == "integrity":
+        return report_integrity(rules, entries)
+    if action == "migrate-updater":
+        return migrate_updater(args[0], rules, units, cli, entries, originals)
     if action == "unit-owned":
         name, = args
         return name in UNIT_NAMES and name in entries and digest(units / name) == entries[name]

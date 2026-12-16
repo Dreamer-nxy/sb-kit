@@ -70,6 +70,50 @@ if bash "$checkout/sbctl.sh" misspelled-command >/dev/null 2>&1; then fail "acce
 [[ $(systemctl show "$service" -p InvocationID --value) == "$invocation" ]] && listening 39182 || fail "sync interrupted the service"
 [[ $(sha256sum "$config/conf/socks-39182.json" "$config/meta/socks-39182.json") == "$node_hash" ]] || fail "sync changed the node"
 
+echo "== Preview, apply and restore a node batch with loopback binding"
+systemctl reset-failed "$service"
+snapshot=$("$ctl" snapshot save)
+[[ -n "$snapshot" ]] && "$ctl" snapshot list | grep -Fx "$snapshot" >/dev/null || fail "snapshot not listed"
+batch="$fixtures/nodes.json"
+cat >"$batch" <<'JSON'
+[
+  {"action":"add","proto":"socks","port":39190,"ip":"127.0.0.1","listen_ip":"127.0.0.1","outbound_ip":"127.0.0.1"},
+  {"action":"add","proto":"socks","port":39191,"ip":"127.0.0.1","listen_ip":"127.0.0.1"}
+]
+JSON
+invocation=$(systemctl show "$service" -p InvocationID --value)
+before=$(sha256sum "$config/config.json" "$config"/conf/*.json "$config"/meta/*.json)
+"$ctl" batch "$batch" --dry-run
+[[ $(systemctl show "$service" -p InvocationID --value) == "$invocation" ]] || fail "preview restarted service"
+[[ $(sha256sum "$config/config.json" "$config"/conf/*.json "$config"/meta/*.json) == "$before" ]] || fail "preview wrote changes"
+"$ctl" batch "$batch"
+[[ $(systemctl show "$service" -p InvocationID --value) != "$invocation" ]] || fail "batch did not restart service"
+wait_for_listener 39190 && listening 39191 && listening 39182 || fail "batch listeners"
+[[ $(ss -H -lnt "sport = :39190") == *127.0.0.1:39190* ]] || fail "wrong listen address"
+grep -Fq 'sbkit-bind-socks-39190' "$config/config.json" || fail "missing source binding"
+invocation=$(systemctl show "$service" -p InvocationID --value)
+echo '[{"action":"change","tag":"socks-39190","remark":"ci-only"}]' >"$batch"
+"$ctl" batch "$batch"
+grep -Fq 'ci-only' "$config/meta/socks-39190.json" || fail "remark not saved"
+[[ $(systemctl show "$service" -p InvocationID --value) == "$invocation" ]] || fail "remark restarted service"
+echo '[{"action":"change","tag":"socks-39190","port":39192},{"action":"del","tag":"socks-39191"}]' >"$batch"
+"$ctl" batch "$batch"
+[[ $(systemctl show "$service" -p InvocationID --value) != "$invocation" ]] || fail "port move did not restart service"
+if listening 39190 || listening 39191; then fail "retired batch port is still live"; fi
+wait_for_listener 39192 && grep -Fq 'sbkit-bind-socks-39192' "$config/config.json" || fail "binding lost on port move"
+invocation=$(systemctl show "$service" -p InvocationID --value)
+"$ctl" snapshot restore "$snapshot" --dry-run
+[[ $(systemctl show "$service" -p InvocationID --value) == "$invocation" ]] && listening 39192 || fail "restore preview changed service"
+"$ctl" snapshot restore "$snapshot"
+[[ $(systemctl show "$service" -p InvocationID --value) != "$invocation" ]] && wait_for_listener 39182 || fail "restore did not activate"
+if listening 39192 || grep -Fq 'sbkit-bind-socks-' "$config/config.json"; then fail "binding survived restore"; fi
+for port in 39190 39191 39192; do
+  [[ ! -e "$config/meta/socks-$port.json" && ! -e "$config/conf/socks-$port.json" ]] || fail "batch node survived restore"
+done
+[[ $(sha256sum "$config/conf/socks-39182.json" "$config/meta/socks-39182.json") == "$node_hash" ]] || fail "restore changed original node"
+grep -Fq 'geosite-category-netdisk-cn' "$config/config.json" || fail "restore removed existing CN policy"
+systemctl reset-failed "$service"
+
 echo "== Reject a firewall unit failure and retain the original service"
 mkdir -p "$dropin"
 printf '[Service]\nExecStartPre=/bin/false\n' >"$dropin/fail-start.conf"

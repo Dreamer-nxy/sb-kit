@@ -23,6 +23,8 @@ systemctl() {
         *FragmentPath*sbkit-rules-update*) [[ ! -e "$WORK/route-fragment" ]] || cat "$WORK/route-fragment" ;;
         *DropInPaths*sbkit-rules-update*) [[ ! -e "$WORK/route-dropins" ]] || cat "$WORK/route-dropins" ;;
       esac ;;
+    enable) [[ ! -f "$WORK/enable-failed" ]] || return 1
+      if [[ ! -f "$WORK/enable-ignored" ]]; then touch "$WORK/is-enabled"; fi ;;
     is-active|is-enabled) [[ -f "$WORK/$1" ]] ;;
   esac
 }
@@ -77,13 +79,89 @@ curl() {
 make_release "sha256:$SHA"
 echo original >"$SB_BIN"
 chmod 755 "$SB_BIN"
-install_singbox_binary v1.14.4
+stage_singbox_binary v1.14.4
+install_singbox_binary
 [[ "$("$SB_BIN" version)" == "sing-box version 1.14.4" && "$(cat "${SB_BIN}.bak")" == original ]] || fail "install did not retain rollback core"
 restore_singbox_binary
 for invalid in "" "sha256:invalid" "sha256:$(printf '%064d' 0)"; do
   make_release "$invalid"
-  if (trap - EXIT; install_singbox_binary v1.14.4) >/dev/null 2>&1; then fail "accepted invalid digest"; fi
+  if (trap - EXIT; stage_singbox_binary v1.14.4) >/dev/null 2>&1; then fail "accepted invalid digest"; fi
   [[ "$(cat "$SB_BIN")" == original ]] || fail "unverified core published"
+done
+
+# A failed first install must not publish anything before its port, public
+# address and release are known. No real network or package manager is used.
+for issue in busy missing-ip malformed-ip bad-release; do
+  set_paths "preflight-$issue"
+  if (
+    ensure_base_deps() { :; }
+    check_cli_name() { :; }
+    is_port_busy() { [[ "$issue" == busy ]]; }
+    detect_public_ip() {
+      case "$issue" in
+        missing-ip) return 1 ;;
+        malformed-ip) echo '<html>' ;;
+        *) echo 203.0.113.1 ;;
+      esac
+    }
+    backup_existing_singbox() { touch "$WORK/too-early"; exit 1; }
+    stage_singbox_binary() {
+      [[ "$issue" == bad-release ]] || touch "$WORK/too-early"
+      die "mock release failed"
+    }
+    main install --proto vless-reality --no-tune --non-interactive
+  ) >/dev/null 2>&1; then fail "accepted failed preflight: $issue"; fi
+  [[ ! -e "$WORK/too-early" && ! -e "$SB_DIR" && ! -e "$SB_BIN" && ! -e "$SB_CTL_DST" ]] ||
+    fail "preflight published a partial install: $issue"
+done
+
+# Binding is validated before fetching the release, and must never silently
+# fall back to a detected address. Loopback needs no external connectivity.
+set_paths install-binding
+(
+  ensure_base_deps() { :; }
+  check_cli_name() { :; }
+  detect_public_ip() { touch "$WORK/detected"; return 1; }
+  stage_singbox_binary() { touch "$WORK/downloaded"; }
+  backup_existing_singbox() { :; }
+  install_self() { :; }
+  install_singbox_binary() { :; }
+  ensure_singbox_system() { :; }
+  ensure_base_config() { :; }
+  cmd_add() { echo "$*" >"$WORK/binding-args"; }
+  install_node() { main install --proto socks --no-tune --non-interactive "$@"; }
+  for ip in bad-address 0.0.0.0 192.0.2.239; do
+    if install_node --bind-ip "$ip" >/dev/null 2>&1; then fail "accepted invalid or absent binding $ip"; fi
+  done
+  if install_node --bind-ip 127.0.0.1 --ip 203.0.113.2 >/dev/null 2>&1; then fail "accepted conflicting addresses"; fi
+  if install_node --ip 203.0.113.2 --bind-ip 127.0.0.1 >/dev/null 2>&1; then fail "accepted reverse conflict"; fi
+  [[ ! -e "$WORK/downloaded" && ! -e "$WORK/detected" ]] || fail "binding check happened too late"
+  install_node --bind-ip 127.0.0.1 >/dev/null
+  [[ ! -e "$WORK/detected" && $(cat "$WORK/binding-args") == "socks --bind-ip 127.0.0.1 --non-interactive" ]] ||
+    fail "did not forward bound address to node creation"
+)
+
+# Both an explicit error and a nominal success without persistent enablement
+# must abort before node creation. Retrying the same command must work.
+for issue in enable-failed enable-ignored; do
+  set_paths "startup-$issue"
+  touch "$WORK/$issue"
+  (
+    ensure_base_deps() { :; }
+    check_cli_name() { :; }
+    stage_singbox_binary() { :; }
+    install_self() { :; }
+    install_singbox_binary() { :; }
+    ensure_base_config() { :; }
+    cmd_add() { echo "$*" >"$SB_DIR/args"; }
+    args=(install --proto socks --ip 203.0.113.2 --no-tune --non-interactive)
+    if main "${args[@]}" >"$WORK/retry-output" 2>&1; then fail "accepted $issue"; fi
+    grep -Fq '重试原安装命令' "$WORK/retry-output" || fail "no retry guidance for $issue"
+    [[ ! -e "$SB_DIR/args" ]] || fail "created a node after $issue"
+    rm "$WORK/$issue"
+    main "${args[@]}" >/dev/null
+    grep -Fq -- '--ip 203.0.113.2' "$SB_DIR/args" || fail "failed to resume after $issue"
+  )
 done
 
 set_paths native

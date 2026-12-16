@@ -53,6 +53,7 @@ STUB
 
   touch "$work/fail"
   expect_failure 'a failing installer'
+  grep -Fq '可重新执行一键安装命令' "$work/output"
   [[ ! -e "$dest" && $(cat "$work/calls") == called ]]
   if compgen -G '/root/.sb-kit-install.*' >/dev/null; then return 1; fi
   rm "$work/fail"

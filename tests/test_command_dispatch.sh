@@ -217,13 +217,15 @@ main sync >/dev/null
 (
   ensure_base_deps() { echo deps >>"$events"; }
   backup_existing_singbox() { echo backup >>"$events"; }
-  install_singbox_binary() { require_real_lock; echo download >>"$events"; }
+  detect_public_ip() { require_real_lock; echo ip >>"$events"; echo 203.0.113.1; }
+  stage_singbox_binary() { require_real_lock; echo download >>"$events"; }
+  install_singbox_binary() { require_real_lock; echo core >>"$events"; }
   ensure_singbox_system() { :; }
   ensure_base_config() { :; }
   cmd_add() { :; }
   main install --proto socks --no-tune --non-interactive >/dev/null
 )
-[[ "$(cat "$events")" == $'deps\nbackup\nsync\ndownload' ]] || fail "installer did not publish once before downloading the core"
+[[ "$(cat "$events")" == $'deps\nip\ndownload\nbackup\nsync\ncore' ]] || fail "installer published before preflight or skipped the protected sync"
 
 : >"$events"
 (

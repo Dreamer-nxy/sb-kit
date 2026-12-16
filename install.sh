@@ -33,7 +33,11 @@ install_sb() (
   stage=$(mktemp -d /root/.sb-kit-install.XXXXXXXX)
   trap 'rm -rf -- "$stage"' EXIT
   GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch main https://github.com/Dreamer-nxy/sb-kit.git "$stage/source"
-  bash "$stage/source/sbctl.sh" install --proto vless-reality --port 443 --sni auto --no-tune --non-interactive </dev/null
+  bash "$stage/source/sbctl.sh" install --proto vless-reality --port 443 --sni auto --no-tune --non-interactive </dev/null || {
+    local rc=$?
+    echo '一键安装未完成，临时源码将自动清理。若 sb i 尚无新节点，排除故障后可重新执行一键安装命令。' >&2
+    exit "$rc"
+  }
   mv -nT -- "$stage/source" "$checkout"
   if [[ -e "$stage/source" ]]; then
     echo "服务已安装。安装期间出现了 $checkout，已保留该目录。" >&2

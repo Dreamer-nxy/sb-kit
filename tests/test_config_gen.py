@@ -261,6 +261,8 @@ class TestSbKitConfigGen(unittest.TestCase):
         tmp = Path(self.tmp.name)
         cfg, rules = tmp / "config.json", tmp / "rules"
         rules.mkdir()
+        for _, name, _ in config_gen.route_plan_for_mode("on"):
+            (rules / name).write_bytes(b"fixture")
         run_gen("base-config", "--out", str(cfg), "--cn-mode", "on", "--rules-dir", str(rules))
         shell = ('source "$1"; SB_CONFIG="$2"; SB_RULES_DIR="$3"; need_root() { :; }; '
                  'systemctl() { printf "%s\n" LoadState=loaded ActiveState=inactive UnitFileState=enabled; }; '
@@ -268,9 +270,12 @@ class TestSbKitConfigGen(unittest.TestCase):
         for version, label in (("abcd1234abcd", "未经固定"), ("a" * 40, "已固定")):
             run_gen("route-state", "--file", str(rules / "route-state.json"), "set",
                     "--mode", "on", "--geosite-commit", version)
+            subprocess.run([sys.executable, str(ROOT / "lib/route_ownership.py"), "record", str(cfg), str(rules),
+                            str(tmp), str(tmp / "sb"), str(tmp), "on", str(rules), ""], check=True)
             result = subprocess.run(["bash", "-c", shell, "_", str(ROOT / "sbctl.sh"), str(cfg), str(rules)],
                                     capture_output=True, text=True, check=True)
             self.assertIn(label, result.stdout)
+            self.assertIn("21/21", result.stdout)
             self.assertIn("运行=inactive, 启用=enabled", result.stdout)
         cfg.write_text("not JSON")
         quiet = 'source "$1"; SB_CONFIG="$2"; SB_RULES_DIR="$3"; need_root() { :; }; acquire_lock() { :; }; cmd_route update --quiet'

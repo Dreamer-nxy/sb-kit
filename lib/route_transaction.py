@@ -71,11 +71,35 @@ def install_file(src, dst):
         os.replace(candidate, dst)
 
 
+def matches_snapshot(live, saved):
+    if not os.path.lexists(saved) or not os.path.lexists(live):
+        return not os.path.lexists(saved) and not os.path.lexists(live)
+    current, expected = live.lstat(), saved.lstat()
+    if (current.st_mode, current.st_uid, current.st_gid) != (expected.st_mode, expected.st_uid, expected.st_gid):
+        return False
+    if live.is_symlink():
+        return os.readlink(live) == os.readlink(saved)
+    return live.is_file() and live.read_bytes() == saved.read_bytes()
+
+
 def main():
     action, first, second = sys.argv[1:]
     a, b = Path(first), Path(second)
     if action == "install":
         install_file(a, b)
+        return
+    if action == "verify-config":
+        # The writer may have died on either side of the atomic replace.
+        if not matches_snapshot(a, b / "backup/config.json") and not matches_snapshot(a, b / "live.json"):
+            raise ValueError(f"基础配置已被其他操作修改，保留当前文件及事务备份，请先核对: {a}、{b}")
+        return
+    if action == "config-changed":
+        # Preserve an operator's formatting on a semantically identical update.
+        try:
+            changed = a.is_symlink() or not a.is_file() or json.loads(a.read_bytes()) != json.loads(b.read_bytes())
+        except ValueError:  # An existing installation may use a non-JSON config.
+            changed = True
+        print(int(changed))
         return
     old = b / "rules.original"
     candidate = b / "rules"

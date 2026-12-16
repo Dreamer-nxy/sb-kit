@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, "codex/**" ]
   pull_request:
     branches: [ main ]
 
@@ -28,6 +28,9 @@ jobs:
         run: |
           sudo bash tests/test_bootstrap.sh
           bash tests/test_install_safety.sh
+          bash tests/test_upgrade.sh
+          bash tests/test_operations.sh
+          bash tests/test_bindings.sh
           bash tests/test_firewall_lifecycle.sh
 
       - name: Concurrent deployment, read-only commands and interrupted sync

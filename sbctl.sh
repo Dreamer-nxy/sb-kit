@@ -10,7 +10,7 @@
 set -euo pipefail
 umask 022
 
-SBKIT_VERSION="0.4.0"
+SBKIT_VERSION="0.5.0"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 LIB_DIR="${SCRIPT_DIR}/lib"
@@ -235,13 +235,17 @@ is_staging_copy() {
 }
 
 check_cli_name() {
-  local selected unit_dir="${SB_UNIT%/*}" old="${SB_CTL_DST%/*}/sbctl"
+  local selected updater="${SB_UNIT%/*}/sbkit-rules-update.service"
   if selected=$(type -P sb) && [[ "$selected" != "$SB_CTL_DST" && ! "$selected" -ef "$SB_CTL_DST" ]]; then
     die "命令 sb 已由 $selected 提供，请先解决命名冲突"
   fi
-  if [[ -f "$unit_dir/sbkit-rules-update.service" ]] &&
-     grep -Fxq "ExecStart=$old route update --quiet" "$unit_dir/sbkit-rules-update.service"; then
-    die "旧周更任务仍调用 $old。请先用旧版关闭回国阻断，同步后运行 sb cn on 重新开启。"
+  SB_UPDATER_MIGRATION=none
+  if [[ -e "$updater" || -L "$updater" || -f "$SB_RULES_DIR/.sb-kit-route-files.json" ]]; then
+    SB_UPDATER_MIGRATION=$(route_file_action migrate-updater check) || die "周更服务归属检查失败"
+    if [[ "$SB_UPDATER_MIGRATION" == migrate ]]; then
+      route_unit_scope_clear sbkit-rules-update.service && route_unit_scope_clear sbkit-rules-update.timer ||
+        die "周更服务存在外部设置，无法自动迁移"
+    fi
   fi
   python3 "$LIB_DIR/bundle.py" check-cli "$SB_LIB_DST" "$SB_CTL_DST" || die "管理命令路径检查失败"
 }
@@ -258,6 +262,11 @@ install_self() {
   check_cli_name
   version=$(python3 "$LIB_DIR/bundle.py" publish "$source" "$SB_LIB_DST" "$SB_CTL_DST") ||
     die "同步失败，请检查源码或安装目录"
+  if [[ "${SB_UPDATER_MIGRATION:-}" == migrate ]]; then
+    route_unit_scope_clear sbkit-rules-update.service && route_unit_scope_clear sbkit-rules-update.timer &&
+      route_file_action migrate-updater write && systemctl daemon-reload && route_file_action migrate-updater finish ||
+      die "管理工具已发布，周更服务迁移未完成，请排查后重试 sync"
+  fi
   if [[ "$quiet" != 1 ]]; then ok "管理命令已就绪: ${SB_CTL_DST} (sb-kit ${version})"; fi
 }
 
@@ -322,9 +331,12 @@ download_release_file() {
   return 1
 }
 
-install_singbox_binary() {
-  local target_ver="${1:-latest}"
-  local arch api_url tag asset_name dl_url expected_sha tmpdir tarball
+# Leave the verified candidate beside the live executable. The service user
+# cannot traverse mktemp -d's 0700 download directory to check a candidate.
+stage_singbox_binary() {
+  local target_ver="${1:-latest}" skip_current="${2:-0}"
+  local arch api_url tag asset_name dl_url expected_sha tmpdir tarball current
+  SB_CORE_CANDIDATE=""
   arch=$(detect_arch)
   tmpdir=$(mktemp -d) || die "无法创建下载临时目录"
   CLEANUP_PATHS+=("$tmpdir")
@@ -359,6 +371,11 @@ PY
   ) || die "在 Release 中未找到适配 linux-${arch} 的资产"
 
   [[ "$expected_sha" =~ ^[0-9a-fA-F]{64}$ ]] || die "Release 未提供有效 SHA-256，已中止安装"
+  if [[ "$skip_current" == 1 && -x "$SB_BIN" ]] && current=$(sb_version) &&
+     [[ -n "$current" && "${current#v}" == "${tag#v}" ]]; then
+    ok "当前已是 sing-box ${tag}，跳过下载和重启。如需重新下载校验，请使用 sb u --force ${tag}"
+    return 0
+  fi
   tarball="${tmpdir}/${asset_name}"
 
   info "下载 sing-box ${tag} (${asset_name})..."
@@ -374,25 +391,28 @@ PY
   extracted=$(find "$tmpdir" -maxdepth 2 -type f -name "sing-box" | head -n 1)
   [[ -n "$extracted" ]] || die "解压后未找到 sing-box 二进制"
 
-  chmod 755 "$extracted" || die "无法设置新核心权限"
-  "$extracted" version >/dev/null 2>&1 || die "新下载的 sing-box 二进制无法执行（架构/libc 不匹配？）"
-  # Keep the previous binary so update can roll back if the new core rejects the config.
+  mkdir -p "${SB_BIN%/*}" || die "无法创建核心目录"
+  SB_CORE_CANDIDATE=$(mktemp "${SB_BIN}.XXXXXX") || die "无法暂存新核心"
+  CLEANUP_PATHS+=("$SB_CORE_CANDIDATE")
+  cp "$extracted" "$SB_CORE_CANDIDATE" && chmod 755 "$SB_CORE_CANDIDATE" || die "无法暂存新核心"
+  "$SB_CORE_CANDIDATE" version >/dev/null 2>&1 || die "新下载的 sing-box 二进制无法执行（架构/libc 不匹配？）"
+  rm -rf "$tmpdir"
+}
+
+install_singbox_binary() {
   local staged
+  [[ -n "${SB_CORE_CANDIDATE:-}" && -x "$SB_CORE_CANDIDATE" ]] || die "缺少已校验的核心"
   if [[ -x "$SB_BIN" ]]; then
     staged=$(mktemp "${SB_BIN}.bak.XXXXXX") || die "无法暂存原核心"
     CLEANUP_PATHS+=("$staged")
     cp -pL "$SB_BIN" "$staged" && mv -f "$staged" "${SB_BIN}.bak" || die "备份原核心失败"
   fi
-  staged=$(mktemp "${SB_BIN}.XXXXXX") || die "无法暂存新核心"
-  CLEANUP_PATHS+=("$staged")
-  mv -f "$extracted" "$staged" && mv -f "$staged" "$SB_BIN" || die "写入新核心失败"
-  rm -rf "$tmpdir"
-  ok "已安装 sing-box ${tag}: ${SB_BIN}"
+  mv -f "$SB_CORE_CANDIDATE" "$SB_BIN" || die "写入新核心失败"
 }
 
 restore_singbox_binary() {
   if [[ -x "${SB_BIN}.bak" ]]; then
-    mv -f "${SB_BIN}.bak" "$SB_BIN"
+    mv -f "${SB_BIN}.bak" "$SB_BIN" || return 1
     warn "已回滚 sing-box 核心至: $(sb_version)"
     return 0
   fi
@@ -471,8 +491,9 @@ ${SB_LOG_DIR}/*.log {
 }
 EOF
 
-  systemctl daemon-reload
-  systemctl enable sing-box >/dev/null 2>&1 || true
+  systemctl daemon-reload || die "无法重新加载 systemd 服务"
+  systemctl enable sing-box >/dev/null && systemctl is-enabled --quiet sing-box ||
+    die "未能确认 sing-box 已开机自启，请检查 systemctl is-enabled sing-box"
 }
 
 current_cn_mode() {
@@ -630,6 +651,9 @@ recover_route_transaction() {
   [[ -d "$pending" && ! -L "$pending" && -f "$pending/.owner" && ! -L "$pending/.owner" ]] &&
     grep -Fxq 'sb-kit route transaction v1' "$pending/.owner" || { warn "无法确认路由事务目录归属: $pending"; return 1; }
   warn "恢复上一次未提交的路由配置: $pending"
+  # Check all external edits before rolling back any part of the transaction.
+  if [[ -f "$pending/config.intent" ]]; then route_file_op verify-config "$SB_CONFIG" "$pending" || return 1; fi
+  if [[ -f "$pending/timer.intent" ]]; then check_transaction_units "$pending" || return 1; fi
   route_file_op restore "$SB_RULES_DIR" "$pending" || return 1
   if [[ -f "$pending/config.intent" ]]; then
     route_file_op install "$pending/backup/config.json" "$SB_CONFIG" || return 1
@@ -645,15 +669,16 @@ recover_route_transaction() {
 }
 
 publish_route_transaction() {
-  local pending="$1" stage="$2" mode="$3" timer_change="$4" was_active="$5"
+  local pending="$1" stage="$2" mode="$3" timer_change="$4" was_active="$5" restart_needed="$6"
   route_file_op publish "$SB_RULES_DIR" "$pending" || return 1
-  if [[ -L "$SB_CONFIG" ]] || ! cmp -s "$pending/live.json" "$SB_CONFIG"; then
+  if [[ -f "$pending/config.change" ]]; then
     touch "$pending/config.intent" && route_file_op install "$pending/live.json" "$SB_CONFIG" || return 1
+    restart_needed=1
   fi
   if [[ "$timer_change" == 1 ]]; then
     touch "$pending/timer.intent" && sync_rules_update_timer "$mode" "$pending" || return 1
   fi
-  if [[ "$was_active" == 1 && -x "$SB_BIN" ]]; then
+  if [[ "$restart_needed" == 1 && "$was_active" == 1 && -x "$SB_BIN" ]]; then
     touch "$pending/restart.intent" && validate_and_restart || return 1
   fi
   mv "$pending" "$stage"
@@ -669,8 +694,8 @@ ensure_base_config() (
   check_route_ownership "$mode" "$list" || return 1
 
   local stage pending="$SB_DIR/.sb-kit-route.pending" state="$SB_ROUTE_STATE_NAME" file
-  local commit="" previous="" plan="" filename need_rules=0 name unit_dir="${SB_UNIT%/*}" was_active=0
-  local timer_change=0
+  local commit="" previous="" cached=0 name unit_dir="${SB_UNIT%/*}" was_active=0
+  local timer_change=0 rules_changed=0 config_changed=0
   stage=$(mktemp -d "${SB_DIR}/.route.XXXXXXXX") || return 1
   # Before publication only private candidates exist. After that point the durable
   # journal owns rollback, even if this process dies before a command returns.
@@ -702,16 +727,17 @@ ensure_base_config() (
   local -a state_args=(--file "$stage/state.next" set --mode "$mode")
   if [[ "$mode" == on ]]; then
     commit="$previous"
-    [[ "$refresh" == 0 && "$commit" =~ ^[0-9a-f]{40}$ ]] || need_rules=1
-    plan=$(python3 "$LIB_DIR/config_gen.py" route-plan --mode on) || return 1
-    while IFS='|' read -r _ filename _; do
-      [[ -f "$stage/rules/$filename" && ! -L "$stage/rules/$filename" && -s "$stage/rules/$filename" ]] || need_rules=1
-    done <<< "$plan"
-    if [[ "$need_rules" == 1 ]]; then
+    if [[ "$previous" =~ ^[0-9a-f]{40}$ ]] && route_file_action integrity >/dev/null 2>&1; then cached=1; fi
+    if [[ "$refresh" == 1 || "$cached" == 0 ]]; then
       commit=$(fetch_rule_commit "$GEOSITE_COMMIT_API") && [[ "$commit" =~ ^[0-9a-f]{40}$ ]] ||
         { warn "无法确定完整上游规则版本，保留当前配置"; return 1; }
+    fi
+    if [[ "$cached" == 0 || "$commit" != "$previous" ]]; then
       download_rules_for_mode on "$stage/downloads" "$commit" || return 1
-      for file in "$stage/downloads"/*.srs; do mv -f "$file" "$stage/rules/" || return 1; done
+      for file in "$stage/downloads"/*.srs; do
+        cmp -s "$file" "$stage/rules/${file##*/}" || rules_changed=1
+        mv -f "$file" "$stage/rules/" || return 1
+      done
       state_args+=(--geosite-commit "$commit" --updated-at "$(date -u +'%Y-%m-%dT%H:%M:%SZ')")
     fi
   fi
@@ -732,6 +758,10 @@ ensure_base_config() (
     chmod 640 "$stage/check.json" "$stage/live.json" || return 1
   if [[ -x "$SB_BIN" && -d "$SB_CONF_DIR" ]]; then
     run_as_service_user "$SB_BIN" check -c "$stage/check.json" -C "$SB_CONF_DIR" || return 1
+  fi
+  if [[ -L "$stage/backup/config.json" ]] || ! cmp -s "$stage/backup/config.json" "$stage/live.json"; then
+    config_changed=$(route_file_op config-changed "$stage/backup/config.json" "$stage/live.json") || return 1
+    if [[ "$config_changed" == 1 ]]; then touch "$stage/config.change" || return 1; fi
   fi
   if [[ "$mode" == on ]]; then write_route_units "$stage/units" || return 1; fi
   for name in sbkit-rules-update.service sbkit-rules-update.timer; do
@@ -769,7 +799,7 @@ ensure_base_config() (
   echo 'sb-kit route transaction v1' >"$stage/.owner" || return 1
   mv "$stage" "$pending" || return 1
   trap 'if [[ -d "$pending" ]]; then (trap - EXIT; recover_route_transaction) || warn "恢复未完成，事务备份保留在 $pending"; fi; rm -rf -- "$stage"' EXIT
-  if ! publish_route_transaction "$pending" "$stage" "$mode" "$timer_change" "$was_active"; then
+  if ! publish_route_transaction "$pending" "$stage" "$mode" "$timer_change" "$was_active" "$rules_changed"; then
     recover_route_transaction || warn "恢复未完成，事务备份保留在 $pending"
     trap 'rm -rf -- "$stage"' EXIT
     return 1
@@ -816,6 +846,10 @@ validate_config() {
 validate_and_restart() {
   info "执行 sing-box check 配置校验..."
   validate_config || return 1
+  restart_checked_singbox
+}
+
+restart_checked_singbox() {
   systemctl restart sing-box || return 1
   local i
   for i in 1 2 3; do
@@ -1176,6 +1210,56 @@ remove_node_firewall() {
   remove_port_whitelist "$1" && remove_hy2_hopping "$1"
 }
 
+# Stage the outbound choices together with the inbounds. sing-box prepends
+# conf/ rules on merge; terminal routes belong after the main policy instead.
+prepare_node_base() {
+  local stage="$1" offline="${2:-0}" mode="${3:-all}" remove="${4:-}"
+  local -a opts=("$LIB_DIR/bindings.py" "$SB_CONFIG" "$SB_META_DIR" "$stage")
+  [[ "$offline" != 1 ]] || opts+=(--offline)
+  [[ "$mode" != delta ]] || opts+=(--delta)
+  [[ -z "$remove" ]] || opts+=(--remove "$remove")
+  python3 "${opts[@]}" || return 1
+  if [[ -f "$stage/config.json" ]]; then
+    chown root:"$SB_GROUP" "$stage/config.json" "$stage/orig-config.json" &&
+      chmod 640 "$stage/config.json" "$stage/orig-config.json" || return 1
+  fi
+}
+
+publish_node_base() {
+  local stage="$1"
+  [[ -f "$stage/config.json" ]] || return 0
+  [[ ! -L "$SB_CONFIG" ]] && cmp -s "$stage/orig-config.json" "$SB_CONFIG" ||
+    { warn "基础配置在操作期间被修改，取消发布"; return 1; }
+  cmp -s "$stage/config.json" "$SB_CONFIG" && return 0
+  touch "$stage/base.intent" && route_file_op install "$stage/config.json" "$SB_CONFIG"
+}
+
+restore_node_base() {
+  local stage="$1"
+  [[ -f "$stage/base.intent" ]] || return 0
+  if [[ ! -L "$SB_CONFIG" ]]; then
+    cmp -s "$stage/orig-config.json" "$SB_CONFIG" && return 0
+    if cmp -s "$stage/config.json" "$SB_CONFIG"; then
+      route_file_op install "$stage/orig-config.json" "$SB_CONFIG" && return 0
+    fi
+  fi
+  warn "无法安全恢复主配置，保留配置和备份，请检查 $stage"
+  return 1
+}
+
+validate_node_change() {
+  if [[ "$1" == 1 ]]; then
+    validate_and_restart
+  else
+    validate_config && ok "配置已校验，服务保持停止"
+  fi
+}
+
+valid_node_name() {
+  [[ "$1" =~ ^(vless-reality|hy2|naive|anytls|ss2022|socks)-[1-9][0-9]{0,4}$ ]]
+}
+
+
 require_unused_node_tag() {
   local tag="$1"
   if [[ -e "$SB_CONF_DIR/$tag.json" || -e "$SB_META_DIR/$tag.json" ]]; then
@@ -1232,6 +1316,7 @@ cmd_add() {
   fi
 
   local port="" sni="" domain="" cert="" key="" email="" cf_token="${SB_CF_TOKEN:-}" remark="" ip="" country=""
+  local listen_ip="" outbound_ip="" bind_ip=""
   local hop_range="" masquerade="" whitelist="" self_signed=0 generate_only=0 out_dir=""
   local non_interactive=0 skip_cn=0
 
@@ -1248,6 +1333,9 @@ cmd_add() {
         cf_token="$2"; shift 2 ;;
       --remark)          remark="$2"; shift 2 ;;
       --ip)              ip="$2"; shift 2 ;;
+      --bind-ip)         bind_ip="${2:?请指定 IP}"; shift 2 ;;
+      --listen-ip)       listen_ip="${2:?请指定 IP}"; shift 2 ;;
+      --outbound-ip)     outbound_ip="${2:?请指定 IP}"; shift 2 ;;
       --country)         country="$2"; shift 2 ;;
       --hop-range)       hop_range="$2"; shift 2 ;;
       --masquerade)      masquerade="$2"; shift 2 ;;
@@ -1259,6 +1347,8 @@ cmd_add() {
       --skip-cn)         skip_cn=1; shift ;;
       -h|--help)
         echo "用法: sb add [vless-reality|hy2|naive|anytls|ss2022|socks] [--port N] [--sni HOST] [--domain HOST] [--hop-range A:B] [--masquerade URL] [--whitelist IP1,IP2]"
+        echo "多 IP: --bind-ip IP 同时设置分享、监听和出口地址；也可分开设置 --ip IP --listen-ip IP --outbound-ip IP"
+        echo "离线生成: --generate-only --out-dir 目录 --country 国家代码"
         echo "快捷协议: sb a r（REALITY）、sb a hy（Hysteria2）、sb a ss（Shadowsocks 2022）"
         echo "提示: Cloudflare DNS-01 Token 建议通过环境变量 SB_CF_TOKEN 传入。"
         return 0
@@ -1268,6 +1358,11 @@ cmd_add() {
   done
 
   require_supported_protocol "$proto"
+  if [[ -n "$bind_ip" ]]; then
+    [[ -z "$listen_ip$outbound_ip" && ( -z "$ip" || "$ip" == "$bind_ip" ) ]] ||
+      die "--bind-ip 不能与独立地址参数混用"
+    ip="$bind_ip"; listen_ip="$bind_ip"; outbound_ip="$bind_ip"
+  fi
   if [[ "$generate_only" -eq 0 ]]; then
     need_root
     acquire_lock
@@ -1376,6 +1471,9 @@ cmd_add() {
       ;;
   esac
 
+  if [[ -z "$ip" && -n "$listen_ip" && "$listen_ip" != "::" && "$listen_ip" != "0.0.0.0" ]]; then
+    ip="$listen_ip"
+  fi
   [[ -n "$ip" ]] || ip=$(detect_public_ip)
   if [[ -z "$country" ]]; then
     local cc_rtt
@@ -1410,6 +1508,8 @@ cmd_add() {
     --proto "$proto"
     --port "$port"
     --ip "$ip"
+    --listen-ip "$listen_ip"
+    --outbound-ip "$outbound_ip"
     --country "$country"
     --conf-dir "$conf_dir"
     --meta-dir "$meta_dir"
@@ -1433,6 +1533,14 @@ cmd_add() {
   tag=$(echo "$gen_out" | awk -F= '$1=="TAG"{print $2; exit}')
 
   if [[ "$generate_only" -eq 1 ]]; then
+    if [[ -n "$outbound_ip" || -f "$out_dir/.sbkit-preview" ]]; then
+      if [[ -e "$out_dir/config.json" && ! -f "$out_dir/.sbkit-preview" ]]; then
+        die "保留已有的 config.json，请选择新的预览目录"
+      fi
+      touch "$out_dir/.sbkit-preview"
+      python3 "$LIB_DIR/config_gen.py" base-config --out "$out_dir/config.json" --meta-dir "$meta_dir" ||
+        die "无法生成预览的出口配置"
+    fi
     ok "干跑配置已生成于: ${out_dir}"
     print_node_result "$tag" "$gen_out"
     return 0
@@ -1440,11 +1548,15 @@ cmd_add() {
 
   local was_active=0
   systemctl is-active --quiet sing-box && was_active=1
+  local activate="$was_active"
+  if ! compgen -G "${SB_CONF_DIR}/*.json" >/dev/null || [[ "${SB_INSTALLING:-0}" == 1 ]]; then activate=1; fi
+  prepare_node_base "$out_dir" 0 delta || die "新增节点预检失败"
   # A service restart at any time may load conf/. Keep the candidate private until protected.
   apply_node_firewall "$proto" "$tag" "$port" "$whitelist" "$hop_range" ||
     die "防火墙规则应用失败，已放弃新增节点"
 
-  if ! publish_node_files "$out_dir" "$tag" || ! validate_and_restart; then
+  if ! publish_node_files "$out_dir" "$tag" || ! publish_node_base "$out_dir" || ! validate_node_change "$activate"; then
+    restore_node_base "$out_dir" || { CLEANUP_PATHS=(); die "主配置恢复失败"; }
     rm -f "${SB_CONF_DIR}/${tag}.json" "${SB_META_DIR}/${tag}.json" ||
       die "无法撤销新增配置，保留防火墙规则"
     restore_node_service "$was_active" || die "恢复原服务状态失败，保留防火墙规则"
@@ -1461,7 +1573,8 @@ pick_existing_tag() {
   local f
   for f in "${SB_META_DIR}"/*.json; do
     [[ -f "$f" ]] || continue
-    tags+=("$(basename "$f" .json)")
+    f=${f##*/}
+    tags+=("${f%.json}")
   done
   [[ ${#tags[@]} -gt 0 ]] || die "当前没有任何已配置的节点"
   local i
@@ -1482,11 +1595,18 @@ cmd_modify() {
   fi
 
   local new_port="" new_sni="" new_remark="" new_wl="" clear_wl=0 rotate=0
-  local new_hop="" clear_hop=0 new_masq=""
+  local new_hop="" clear_hop=0 new_masq="" masq_set=0
+  local new_ip="" bind_ip="" listen_ip="" outbound_ip="" listen_set=0 outbound_set=0
   local has_flags=0
   while [[ $# -gt 0 ]]; do
     has_flags=1
     case "$1" in
+      --ip)              new_ip="${2:?请指定 IP}"; shift 2 ;;
+      --bind-ip)         bind_ip="${2:?请指定 IP}"; shift 2 ;;
+      --listen-ip)       listen_ip="${2:?请指定 IP}"; listen_set=1; shift 2 ;;
+      --outbound-ip)     outbound_ip="${2:?请指定 IP}"; outbound_set=1; shift 2 ;;
+      --clear-listen-ip) listen_ip=""; listen_set=1; shift ;;
+      --clear-outbound-ip) outbound_ip=""; outbound_set=1; shift ;;
       --port)            new_port="$2"; shift 2 ;;
       --sni)             new_sni="$2"; shift 2 ;;
       --remark)          new_remark="$2"; shift 2 ;;
@@ -1494,9 +1614,10 @@ cmd_modify() {
       --clear-whitelist) clear_wl=1; shift ;;
       --hop-range)       new_hop="$2"; shift 2 ;;
       --clear-hop-range) clear_hop=1; shift ;;
-      --masquerade)      new_masq="$2"; shift 2 ;;
+      --masquerade)      new_masq="$2"; masq_set=1; shift 2 ;;
       --rotate-creds)    rotate=1; shift ;;
       -h|--help)
+        echo "地址: --bind-ip IP 或分别设置 --ip IP --listen-ip IP --outbound-ip IP；重置用 --clear-listen-ip / --clear-outbound-ip"
         echo "用法: sb change [tag] [--port N] [--sni auto|HOST] [--rotate-creds] [--remark NAME] [--whitelist IP1,IP2|--clear-whitelist] [--hop-range A:B|--clear-hop-range] [--masquerade URL]"
         return 0
         ;;
@@ -1507,6 +1628,8 @@ cmd_modify() {
   need_root
   acquire_lock
   [[ -n "$tag" ]] || tag=$(pick_existing_tag)
+  valid_node_name "$tag" || die "节点标识无效"
+  [[ ! -L "$SB_META_DIR/$tag.json" && ! -L "$SB_CONF_DIR/$tag.json" ]] || die "节点文件为符号链接，已保留"
   [[ -f "${SB_META_DIR}/${tag}.json" ]] || die "找不到节点元数据: ${tag}"
   local cur_proto cur_port old_hop old_wl
   IFS='|' read -r cur_proto cur_port old_hop old_wl < <(
@@ -1526,6 +1649,7 @@ PY
     [[ "$cur_proto" == "ss2022" || "$cur_proto" == "socks" ]] && printf '  5) 修改 / 清空来源 IP 白名单\n'
     [[ "$cur_proto" == "hy2" ]] && printf '  6) 修改 / 清空 UDP 端口跳跃区间\n'
     [[ "$cur_proto" == "hy2" ]] && printf '  7) 修改主动探测伪装 URL (masquerade)\n'
+    printf '  8) 设置分享、监听和出口为同一块本机 IP\n'
     local act=""
     read -rp "请选择修改项: " act
     case "$act" in
@@ -1545,13 +1669,30 @@ PY
           clear_hop=1; new_hop=""
         fi
         ;;
-      7) read -rp "请输入伪装 URL（如 https://www.debian.org，留空清除）: " new_masq ;;
+      7) read -rp "请输入伪装 URL（如 https://www.debian.org，留空清除）: " new_masq; masq_set=1 ;;
+      8) read -rp "本机 IP（留空取消）: " bind_ip; [[ -n "$bind_ip" ]] || return 0 ;;
       *) die "无效选择" ;;
     esac
   else
     [[ "$new_sni" == "auto" ]] && new_sni=$(select_reality_sni "auto" 1 0)
   fi
 
+  if [[ -n "$bind_ip" ]]; then
+    [[ -z "$new_ip" && "$listen_set$outbound_set" == 00 ]] || die "--bind-ip 不能与独立地址参数混用"
+    new_ip="$bind_ip"; listen_ip="$bind_ip"; outbound_ip="$bind_ip"; listen_set=1; outbound_set=1
+  fi
+  if [[ -z "$new_port$new_sni$new_wl$new_hop" &&
+        "$listen_set$outbound_set$clear_wl$clear_hop$masq_set$rotate" == 000000 ]]; then
+    [[ -n "$new_remark$new_ip" ]] || { info "没有变更"; return 0; }
+    local -a fields=(--metadata-only --tag "$tag" --conf-dir "$SB_CONF_DIR" --meta-dir "$SB_META_DIR" --state-dir "$SB_STATE_DIR")
+    [[ -z "$new_ip" ]] || fields+=(--ip "$new_ip")
+    [[ -z "$new_remark" ]] || fields+=(--remark "$new_remark")
+    local result
+    result=$(python3 "$LIB_DIR/config_gen.py" modify "${fields[@]}") || return 1
+    ok "仅更新分享信息，未重启服务"
+    print_node_result "$tag" "$result"
+    return 0
+  fi
   if [[ -n "$new_port" ]]; then
     new_port=$(pick_free_port "$new_port" "$(proto_net_type "$cur_proto")" "$has_flags" "$cur_port")
     if [[ "$new_port" != "$cur_port" ]]; then require_unused_node_tag "${cur_proto}-${new_port}"; fi
@@ -1586,7 +1727,10 @@ PY
   [[ "$clear_wl" -eq 1 ]] && py_args+=(--clear-whitelist)
   [[ -n "$new_hop" ]] && py_args+=(--hop-range "$new_hop")
   [[ "$clear_hop" -eq 1 ]] && py_args+=(--clear-hop-range)
-  [[ -n "$new_masq" ]] && py_args+=(--masquerade "$new_masq")
+  [[ -n "$new_ip" ]] && py_args+=(--ip "$new_ip")
+  [[ "$listen_set" == 1 ]] && py_args+=(--listen-ip "$listen_ip")
+  [[ "$outbound_set" == 1 ]] && py_args+=(--outbound-ip "$outbound_ip")
+  [[ "$masq_set" == 1 ]] && py_args+=(--masquerade "$new_masq")
   [[ "$rotate" -eq 1 ]] && py_args+=(--rotate-creds)
 
   local gen_out new_tag final_port final_wl final_hop
@@ -1596,10 +1740,20 @@ PY
   final_wl=$(echo "$gen_out" | awk -F= '$1=="WHITELIST"{sub(/^WHITELIST=/,""); print; exit}')
   final_hop=$(echo "$gen_out" | awk -F= '$1=="HOP_RANGE"{sub(/^HOP_RANGE=/,""); print; exit}')
 
+  prepare_node_base "$snap_dir" 0 delta "$tag" || die "修改预检失败"
+  if [[ "$new_tag" == "$tag" && "$old_wl" == "$final_wl" && "$old_hop" == "$final_hop" ]] &&
+      cmp -s "$snap_dir/old-conf" "$snap_dir/conf/$tag.json" &&
+      { [[ ! -f "$snap_dir/config.json" ]] || cmp -s "$snap_dir/config.json" "$snap_dir/orig-config.json"; }; then
+    mv -f "$snap_dir/meta/$tag.json" "$SB_META_DIR/$tag.json" || return 1
+    ok "运行配置未变化，未重启服务"
+    print_node_result "$tag" "$gen_out"
+    return 0
+  fi
   apply_node_firewall "$cur_proto" "$new_tag" "$final_port" "$final_wl" "$final_hop" ||
     die "新规则应用失败，已放弃节点修改"
 
-  if ! publish_node_files "$snap_dir" "$new_tag" "$tag" || ! validate_and_restart; then
+  if ! publish_node_files "$snap_dir" "$new_tag" "$tag" || ! publish_node_base "$snap_dir" || ! validate_node_change "$was_active"; then
+    restore_node_base "$snap_dir" || { CLEANUP_PATHS=(); die "主配置恢复失败"; }
     if [[ "$new_tag" != "$tag" ]]; then
       rm -f "$SB_CONF_DIR/$new_tag.json" "$SB_META_DIR/$new_tag.json" ||
         die "无法撤销新节点，保留防火墙规则"
@@ -1646,6 +1800,7 @@ cmd_del() {
   local target="${1:-}"
   [[ -n "$target" ]] || target=$(pick_existing_tag)
 
+  valid_node_name "$target" || die "节点标识无效"
   local conf_file="${SB_CONF_DIR}/${target}.json"
   [[ -f "$conf_file" || -f "${SB_META_DIR}/${target}.json" ]] || die "找不到节点: ${target}"
 
@@ -1653,14 +1808,18 @@ cmd_del() {
   stage=$(mktemp -d "${SB_DIR}/.del.XXXXXX") || return 1
   CLEANUP_PATHS+=("$stage")
   systemctl is-active --quiet sing-box && was_active=1
+  prepare_node_base "$stage" 0 delta "$target" || die "删除预检失败"
   if [[ -f "$conf_file" ]]; then mv "$conf_file" "$stage/node.json" || return 1; fi
 
-  if compgen -G "${SB_CONF_DIR}/*.json" >/dev/null 2>&1; then
-    validate_and_restart && stopped=1
-  else
-    systemctl stop sing-box && stopped=1
+  if publish_node_base "$stage"; then
+    if compgen -G "${SB_CONF_DIR}/*.json" >/dev/null 2>&1; then
+      validate_node_change "$was_active" && stopped=1
+    else
+      systemctl stop sing-box && stopped=1
+    fi
   fi
   if [[ "$stopped" != 1 ]]; then
+    restore_node_base "$stage" || { CLEANUP_PATHS=(); die "主配置恢复失败"; }
     if [[ -f "$stage/node.json" ]]; then mv "$stage/node.json" "$conf_file" || return 1; fi
     restore_node_service "$was_active" || die "删除失败，原配置与防火墙保留，恢复服务失败"
     die "删除失败，已恢复原节点并保留其防火墙"
@@ -1717,7 +1876,7 @@ cmd_route() {
       [[ $# -eq 0 ]] || die "用法: sb cn"
       need_root
       local mode state_file allow_file block_file st_out gs_sha updated
-      local allow_cnt=0 block_cnt=0 srs_cnt=0 timer_state="" status_rc=0
+      local allow_cnt=0 block_cnt=0 integrity="" timer_state="" status_rc=0
       mode=$(current_cn_mode) || return 1
       state_file="${SB_RULES_DIR}/${SB_ROUTE_STATE_NAME}"
       allow_file="${SB_RULES_DIR}/${SB_ALLOW_LIST_NAME}"
@@ -1726,6 +1885,8 @@ cmd_route() {
         st_out=$(python3 "${LIB_DIR}/config_gen.py" route-state --file "$state_file" get) || status_rc=1
         gs_sha=$(awk -F= '$1=="GEOSITE_COMMIT"{print $2; exit}' <<<"$st_out")
         updated=$(awk -F= '$1=="UPDATED_AT"{print $2; exit}' <<<"$st_out")
+        [[ "$gs_sha" =~ ^[0-9a-f]{1,40}$ ]] || gs_sha=""
+        [[ "$updated" =~ ^[0-9T:Z+.-]{10,32}$ ]] || updated=""
       fi
       if [[ -f "$allow_file" ]]; then
         allow_cnt=$(python3 "${LIB_DIR}/config_gen.py" route-domains --file "$allow_file" list 2>/dev/null | wc -l | tr -d '[:space:]') || { allow_cnt='格式有误'; status_rc=1; }
@@ -1734,9 +1895,10 @@ cmd_route() {
         block_cnt=$(python3 "${LIB_DIR}/config_gen.py" route-domains --file "$block_file" list 2>/dev/null | wc -l | tr -d '[:space:]') || { block_cnt='格式有误'; status_rc=1; }
       fi
       if [[ "$mode" == "on" ]]; then
-        srs_cnt=$(python3 "${LIB_DIR}/config_gen.py" route-plan --mode on | wc -l | tr -d '[:space:]')
+        integrity=$(route_file_action integrity) || status_rc=1
         timer_state=$(route_timer_status) || { timer_state="查询失败"; status_rc=1; }
-        ok "当前回国阻断: 已开启（v2fly 精准分类 ${srs_cnt} 个 + 显式补充，不误伤指纹浏览器/飞书/1688）"
+        info "回国阻断配置: 已开启（v2fly 域名分类 + 显式补充）"
+        printf '  本地规则: %s\n' "${integrity:-无法核实，请检查规则归属清单}"
         if [[ "${gs_sha:-}" =~ ^[0-9a-f]{40}$ ]]; then
           printf '  规则集版本: geosite=%s（已固定） | 更新时间: %s\n' "$gs_sha" "${updated:-未知}"
         else
@@ -1821,8 +1983,20 @@ cmd_domain_list() {
   ensure_base_config "$mode" 0 0 "$file" "$op" "$domain"
 }
 
-cmd_install() {
-  local sb_ver="latest" proto="vless-reality" port="" sni="" domain="" ip=""
+finish_install() {
+  if [[ "$1" != 0 ]]; then
+    warn "安装尚未完成。如已有 sb 命令，请先用 sb i 核对节点，避免重复添加。没有新增节点时可排除故障后重试原安装命令。"
+    if [[ -n "$PRE_INSTALL_BACKUP" ]]; then
+      warn "接管前的备份保存在 ${SB_BACKUP_ROOT}/${PRE_INSTALL_BACKUP}"
+    fi
+  fi
+  cleanup_paths
+}
+
+cmd_install() (
+  CLEANUP_PATHS=()
+  trap cleanup_paths EXIT
+  local sb_ver="latest" proto="vless-reality" port="" sni="" domain="" ip="" bind_ip=""
   local cn_mode="off" do_tune=1 bw="500" rtt="auto" swap_size="auto"
   local non_interactive=0 skip_cn=0
 
@@ -1833,7 +2007,11 @@ cmd_install() {
       --port)            port="$2"; shift 2 ;;
       --sni)             sni="$2"; shift 2 ;;
       --domain)          domain="$2"; shift 2 ;;
-      --ip)              ip="$2"; shift 2 ;;
+      --ip|--bind-ip)
+        [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || die "$1 需要一个地址"
+        [[ -z "$ip" && -z "$bind_ip" ]] || die "--ip 和 --bind-ip 只能指定其中一项，且不能重复"
+        if [[ "$1" == --bind-ip ]]; then bind_ip="$2"; else ip="$2"; fi
+        shift 2 ;;
       --block-cn)        cn_mode="on"; shift ;;
       --no-tune)         do_tune=0; shift ;;
       --bw)              bw="$2"; shift 2 ;;
@@ -1843,7 +2021,8 @@ cmd_install() {
       --non-interactive) non_interactive=1; shift ;;
       --skip-cn)         skip_cn=1; shift ;;
       -h|--help)
-        echo "用法: sb install [--proto vless-reality|hy2|naive|anytls|ss2022|socks] [--port 443] [--sni auto|HOST] [--bw 500] [--rtt auto|160] [--no-tune] [--block-cn]"
+        echo "用法: sb install [--proto vless-reality|hy2|naive|anytls|ss2022|socks] [--port 443] [--ip IP | --bind-ip IP] [--sni auto|HOST] [--bw 500] [--rtt auto|160] [--no-tune] [--block-cn]"
+        echo "--ip 仅设置分享地址，--bind-ip 同时指定本机监听、出口和分享地址。"
         return 0
         ;;
       *) die "未知参数: $1" ;;
@@ -1863,9 +2042,43 @@ cmd_install() {
   acquire_lock
   ensure_base_deps
   check_cli_name
+  # Do fallible network and non-interactive port checks before taking over a
+  # running installation. cmd_add rechecks the port at the point of use.
+  if [[ "$non_interactive" == 1 || ! -t 0 ]]; then
+    case "$proto" in
+      r|vless-reality|reality|vless) port="${port:-443}" ;;
+      hy|hy2|hysteria2) port="${port:-8443}" ;;
+      naive) port="${port:-9443}" ;;
+      anytls) port="${port:-10443}" ;;
+    esac
+    if [[ -n "$port" ]]; then
+      port=$(pick_free_port "$port" "$(proto_net_type "$proto")" 1) || return 1
+    fi
+  fi
+  if [[ -n "$bind_ip" ]]; then
+    bind_ip=$(python3 -B - "$LIB_DIR" "$bind_ip" <<'PY'
+import subprocess, sys
+sys.path.insert(0, sys.argv[1])
+from bindings import address, check_local
+try:
+    ip = address(sys.argv[2])
+    check_local({ip})
+    print(ip)
+except (ValueError, OSError, subprocess.SubprocessError) as exc:
+    sys.exit(f"无法使用指定的绑定地址。{exc}")
+PY
+    ) || return 1
+  elif [[ -z "$ip" ]]; then
+    ip=$(detect_public_ip) || return 1
+    python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "$ip" 2>/dev/null ||
+      die "未获取到有效的公网 IP，请使用 --ip <IP> 显式指定"
+  fi
+  stage_singbox_binary "$sb_ver"
   backup_existing_singbox
+  trap 'finish_install "$?"' EXIT
   install_self
-  install_singbox_binary "$sb_ver"
+  install_singbox_binary
+  ok "已安装 sing-box $(sb_version): ${SB_BIN}"
   ensure_singbox_system
   ensure_base_config "$cn_mode" 0 0
 
@@ -1884,37 +2097,30 @@ cmd_install() {
   [[ -n "$sni" ]] && add_args+=(--sni "$sni")
   [[ -n "$domain" ]] && add_args+=(--domain "$domain")
   [[ -n "$ip" ]] && add_args+=(--ip "$ip")
+  [[ -n "$bind_ip" ]] && add_args+=(--bind-ip "$bind_ip")
   [[ "$non_interactive" -eq 1 ]] && add_args+=(--non-interactive)
   [[ "$skip_cn" -eq 1 ]] && add_args+=(--skip-cn)
 
-  cmd_add "${add_args[@]}"
-}
+  SB_INSTALLING=1 cmd_add "${add_args[@]}"
+)
 
 # Both directories live on the same Linux filesystem. Each exchange keeps the
 # live path present, including if systemd opens it during a restart.
 exchange_regen_dirs() {
-  python3 - "$SB_CONF_DIR" "$SB_META_DIR" "$1" <<'PY'
-import ctypes
-import os
+  python3 -B - "$SB_CONF_DIR" "$SB_META_DIR" "$1" "${2:-all}" "$LIB_DIR" <<'PY'
 import sys
 from pathlib import Path
+sys.path.insert(0, sys.argv[5])
+from route_transaction import exchange
 
-conf, meta, stage = map(Path, sys.argv[1:])
-renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
-renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-renameat2.restype = ctypes.c_int
-
-def exchange(live, candidate):
-    at_fdcwd, rename_exchange = -100, 2
-    if renameat2(at_fdcwd, os.fsencode(live), at_fdcwd, os.fsencode(candidate), rename_exchange):
-        raise OSError(ctypes.get_errno(), f"cannot exchange {live} and {candidate}")
-
+conf, meta, stage = map(Path, sys.argv[1:4])
 exchange(meta, stage / "meta")
-try:
-    exchange(conf, stage / "conf")
-except BaseException:
-    exchange(meta, stage / "meta")
-    raise
+if sys.argv[4] != "meta-only":
+    try:
+        exchange(conf, stage / "conf")
+    except BaseException:
+        exchange(meta, stage / "meta")
+        raise
 PY
 }
 
@@ -1941,10 +2147,10 @@ cmd_regen() (
   local -a nodes=("$SB_META_DIR"/*.json)
   [[ "$count" -eq "${#nodes[@]}" ]] || die "重建数量与原有节点数不一致"
   for node_file in "${nodes[@]}"; do
-    tag=$(basename "$node_file")
+    tag=${node_file##*/}
     chown root:"$SB_GROUP" "$stage/conf/$tag" || die "无法设置节点配置权限"
   done
-  local check_base="$SB_CONFIG" has_route_candidate=0
+  prepare_node_base "$stage" || die "节点地址预检失败"
   local route_mode
   route_mode=$(current_cn_mode) || die "无法识别现有路由配置，原配置仍在使用"
   if [[ "$route_mode" == on ]]; then
@@ -1952,34 +2158,26 @@ cmd_regen() (
       --out "$stage/config.json" \
       --log-file "${SB_LOG_DIR}/error.log" \
       --cn-mode "$route_mode" \
-      --rules-dir "$SB_RULES_DIR" --existing-config "$SB_CONFIG" --existing-rules-dir "$SB_RULES_DIR" \
+      --rules-dir "$SB_RULES_DIR" --existing-config "$stage/config.json" --existing-rules-dir "$SB_RULES_DIR" \
       --old-allow-file "${SB_RULES_DIR}/${SB_ALLOW_LIST_NAME}" --old-block-file "${SB_RULES_DIR}/${SB_BLOCK_LIST_NAME}" \
       --allow-file "${SB_RULES_DIR}/${SB_ALLOW_LIST_NAME}" \
       --block-file "${SB_RULES_DIR}/${SB_BLOCK_LIST_NAME}" || die "路由基础配置重建失败，原配置仍在使用"
     chown root:"$SB_GROUP" "$stage/config.json" && chmod 640 "$stage/config.json" || die "无法设置基础配置权限"
-    check_base="$stage/config.json"
-    has_route_candidate=1
   fi
-  run_as_service_user "$SB_BIN" check -c "$check_base" -C "$stage/conf" || die "候选配置校验失败，原配置仍在使用"
+  run_as_service_user "$SB_BIN" check -c "$stage/config.json" -C "$stage/conf" || die "候选配置校验失败，原配置仍在使用"
   sync_legacy_whitelists || die "现有白名单未能生效，原配置仍在使用"
 
   systemctl is-active --quiet sing-box && was_active=1
+  if cmp -s "$SB_CONFIG" "$stage/config.json" && diff -qr "$SB_CONF_DIR" "$stage/conf" >/dev/null &&
+      diff -qr "$SB_META_DIR" "$stage/meta" >/dev/null; then
+    ok "已校验 ${count} 个节点，配置未变，未重启"
+    return 0
+  fi
   keep_stage=1
-  if [[ "$has_route_candidate" == 1 && -f "$SB_CONFIG" ]]; then
-    cp -a "$SB_CONFIG" "$stage/orig-config.json" || die "无法备份原基础配置"
-  fi
   exchange_regen_dirs "$stage" || die "切换重建配置失败"
-  if [[ "$has_route_candidate" == 1 ]]; then
-    mv -f "$stage/config.json" "$SB_CONFIG" || {
-      exchange_regen_dirs "$stage" || true
-      die "切换基础配置失败"
-    }
-  fi
-  if ! validate_and_restart; then
+  if ! publish_node_base "$stage" || ! validate_node_change "$was_active"; then
     exchange_regen_dirs "$stage" || die "恢复原配置失败"
-    if [[ "$has_route_candidate" == 1 && -f "$stage/orig-config.json" ]]; then
-      mv -f "$stage/orig-config.json" "$SB_CONFIG" || die "恢复原基础配置失败"
-    fi
+    restore_node_base "$stage" || die "恢复原基础配置失败"
     if [[ "$was_active" == 1 ]]; then
       validate_and_restart || die "原配置已恢复，服务重启失败"
     else
@@ -1993,21 +2191,45 @@ cmd_regen() (
 )
 
 cmd_update() {
-  [[ $# -le 1 && "${1:-}" != -* ]] || die "用法: sb update [版本]"
+  local skip_current=1 state=inactive had_previous=0
+  if [[ "${1:-}" == --force ]]; then skip_current=0; shift; fi
+  if [[ $# == 1 && ( "$1" == --help || "$1" == -h ) ]]; then
+    echo "用法: sb update [--force] [版本]（--force 重新下载并校验，相同文件不重启）"
+    return 0
+  fi
+  [[ $# -le 1 && "${1:-}" != -* ]] || die "用法: sb update [--force] [版本]"
   need_root
   acquire_lock
-  local target_ver="${1:-latest}"
-  install_singbox_binary "$target_ver"
-  if [[ -f "$SB_CONFIG" ]] && compgen -G "${SB_CONF_DIR}/*.json" >/dev/null 2>&1; then
-    if ! validate_and_restart; then
-      warn "新版 sing-box 与当前配置不兼容或启动失败，正在自动回滚旧版核心..."
-      if restore_singbox_binary; then
-        validate_and_restart || warn "回滚后重启异常，请手动检查 journalctl -u sing-box"
-      fi
-      die "已中止升级并回滚核心（若是 1.13 -> 1.14 跨版本语法变更，可先确认后使用 sb rebuild）"
+  stage_singbox_binary "${1:-latest}" "$skip_current"
+  [[ -n "$SB_CORE_CANDIDATE" ]] || return 0
+  if [[ -x "$SB_BIN" ]]; then
+    had_previous=1
+    if cmp -s "$SB_CORE_CANDIDATE" "$SB_BIN"; then
+      ok "已校验，当前核心与下载文件一致，无需重启"
+      return 0
     fi
   fi
-  rm -f "${SB_BIN}.bak"
+  if [[ -f "$SB_CONFIG" || -f "$SB_DIR/.managed-by-sb-kit" ]]; then
+    [[ -f "$SB_CONFIG" && -d "$SB_CONF_DIR" ]] || die "托管配置不完整，未替换核心"
+    info "使用候选核心校验当前配置..."
+    run_as_service_user "$SB_CORE_CANDIDATE" check -c "$SB_CONFIG" -C "$SB_CONF_DIR" ||
+      die "候选核心校验失败，未替换核心或重启服务。请先确认新版本的配置兼容性"
+    state=$(systemctl show -p ActiveState --value sing-box.service) || die "无法读取服务状态，未替换核心"
+    case "$state" in
+      active) [[ "$had_previous" == 1 ]] || die "运行中的服务缺少可回滚的原核心，已中止升级" ;;
+      inactive|failed) ;;
+      *) die "服务状态为 ${state:-未知}，请待状态稳定后再升级" ;;
+    esac
+  fi
+  install_singbox_binary
+  if [[ "$state" == active ]] && ! restart_checked_singbox; then
+    warn "新版 sing-box 启动失败，正在回滚..."
+    restore_singbox_binary || die "核心回滚失败，请检查 ${SB_BIN}.bak 和服务状态"
+    validate_and_restart || die "原核心已恢复，但服务重启失败，请检查 journalctl -u sing-box"
+    die "升级失败，已回滚核心并恢复原服务"
+  fi
+  if [[ "$had_previous" == 1 ]]; then rm -f "${SB_BIN}.bak"; fi
+  ok "已安装 sing-box $(sb_version)，保留原服务启停状态"
 }
 
 cmd_version() {
@@ -2033,7 +2255,7 @@ cmd_sync() {
 
 cmd_audit() {
   need_root
-  bash "${LIB_DIR}/audit.sh"
+  bash "${LIB_DIR}/audit.sh" "$@"
 }
 
 cmd_uninstall() {
@@ -2140,6 +2362,12 @@ sb (sb-kit ${SBKIT_VERSION})  管理 sing-box 节点
   sb i [目录]         info，查看节点链接，可指定离线节点元数据目录
   sb clash [目录]     导出 Clash/Mihomo 配置片段，可指定离线节点元数据目录
 
+  sb nodes            列出节点的分享、监听和出口地址，不显示凭据
+  sb a socks --bind-ip IP  添加使用指定本机 IP 的节点，端口单独分配
+  sb batch FILE [--dry-run]  批量添加、修改或删除节点
+  sb snapshot save|list   保存或查看节点快照
+  sb snapshot restore ID [--dry-run]  预览或恢复节点快照
+
   sb cn               查看回国阻断状态
   sb cn on|off|update  开启、关闭或更新回国阻断规则
   sb allow [域名]     查看放行名单，带域名时添加
@@ -2151,9 +2379,9 @@ sb (sb-kit ${SBKIT_VERSION})  管理 sing-box 节点
   sb start / sb stop  启动 / 停止服务
   sb v                version，查看管理工具和核心版本
   sb h                help，显示命令帮助
-  sb check            巡检服务与配置
+  sb check [--probe]  巡检服务与配置，--probe 额外检查本机 REALITY 回落
   sb bbr [reset]      TCP 调优，reset 恢复原设置
-  sb u [版本]         update，升级 sing-box 核心
+  sb u [--force] [版本]  升级核心，--force 重新下载并校验
   sb rebuild          按当前核心版本重建节点配置
   sb sync             从源码目录同步管理工具
   sb install [选项]   安装 sing-box 和首个节点
@@ -2203,11 +2431,13 @@ interactive_menu() {
     node_count=0
     node_list=""
     if [[ -d "$SB_META_DIR" ]]; then
-      local f
+      local f name
       for f in "${SB_META_DIR}"/*.json; do
         [[ -f "$f" ]] || continue
         node_count=$((node_count + 1))
-        node_list+="${node_list:+, }$(basename "$f" .json)"
+        name=${f##*/}
+        if (( node_count <= 6 )); then node_list+="${node_list:+, }${name%.json}"; fi
+        if (( node_count == 7 )); then node_list+=" …"; fi
       done
     fi
 
@@ -2230,11 +2460,13 @@ interactive_menu() {
     printf '  [9]  一键安全巡检 (sb check)\n'
     printf '  [10] 核心升级 / 重建配置（sb update / sb rebuild）\n'
     printf '  [11] 彻底卸载\n'
+    printf '  [12] 多 IP 节点 / 查看绑定（不显示凭据）\n'
+    printf '  [13] 批量变更 / 节点快照与恢复\n'
     printf '  [0]  退出\n'
     printf '%b└──────────────────────────────────────────────────────────────┘%b\n' "$C_CYAN" "$C_NC"
 
     local choice=""
-    read -rp "请选择 [0-11]: " choice
+    read -rp "请选择 [0-13]: " choice
     case "$choice" in
       1)
         local bw="" block_cn=""
@@ -2253,10 +2485,10 @@ interactive_menu() {
       2) menu_command add ;;
       3) menu_command change ;;
       4)
-        cmd_links
+        cmd_links || warn "请检查节点元数据"
         local show_y=""
         read -rp "是否顺便打印 Clash/Mihomo YAML 片段? [y/N]: " show_y
-        [[ "${show_y:-n}" =~ ^[Yy]$ ]] && cmd_yaml
+        if [[ "${show_y:-n}" =~ ^[Yy]$ ]]; then cmd_yaml || warn "导出失败"; fi
         ;;
       5) menu_command del ;;
       6)
@@ -2279,7 +2511,7 @@ interactive_menu() {
         esac
         ;;
       7)
-        cmd_route
+        cmd_route || warn "请根据提示检查规则或更新配置"
         printf '  1) 开启回国阻断  2) 关闭回国阻断  3) 立即更新规则集  4) 添加放行域名  5) 添加拦截域名\n'
         local ra="" dom=""
         read -rp "请选择 [1-5，回车取消]: " ra
@@ -2330,6 +2562,37 @@ interactive_menu() {
           exit 0
         fi
         ;;
+      12)
+        menu_command nodes
+        local binding="" protocol=""
+        read -rp "添加绑定节点的本机 IP（回车返回）: " binding
+        if [[ -n "$binding" ]]; then
+          read -rp "协议 [socks/ss2022/vless-reality/hy2/anytls/naive，默认 socks]: " protocol
+          menu_command add "${protocol:-socks}" --bind-ip "$binding"
+        fi
+        ;;
+      13)
+        local op="" target="" yes=""
+        read -rp "1 批量变更  2 保存快照  3 列表  4 恢复快照 [回车返回]: " op
+        case "$op" in
+          1|4)
+            local -a apply
+            if [[ "$op" == 1 ]]; then
+              read -rp "本机批量 JSON 路径: " target
+              apply=(batch "$target")
+            else
+              menu_command snapshot list
+              read -rp "快照 ID: " target
+              apply=(snapshot restore "$target")
+            fi
+            if bash "${BASH_SOURCE[0]}" "${apply[@]}" --dry-run; then
+              read -rp "确认执行上面的变更？[y/N]: " yes
+              [[ "$yes" =~ ^[Yy]$ ]] && menu_command "${apply[@]}"
+            fi ;;
+          2) menu_command snapshot save ;;
+          3) menu_command snapshot list ;;
+        esac
+        ;;
       0) exit 0 ;;
       *) warn "无效选项: ${choice}" ;;
     esac
@@ -2372,7 +2635,7 @@ main() (
       add) cmd_add vless-reality "$1"; return ;;
       cn) route_help; return ;;
       allow|block) echo "用法: sb $sub [域名] 或 sb $sub del <域名>"; return ;;
-      del|sync|rebuild|update|uninstall|check|info|clash|version|start|stop|restart|status) show_help; return ;;
+      del|sync|rebuild|update|uninstall|check|info|clash|version|start|stop|restart|status|nodes) show_help; return ;;
     esac
   fi
 
@@ -2382,6 +2645,16 @@ main() (
     sync)               cmd_sync "$@"; return ;;
     uninstall)          cmd_uninstall "$@"; return ;;
     install)            cmd_install "$@"; return ;;
+    batch|snapshot)
+      # shellcheck source=/dev/null
+      source "$LIB_DIR/operations.sh"
+      if [[ "$sub" == batch ]]; then cmd_batch "$@"; else cmd_snapshot "$@"; fi
+      return ;;
+    nodes)
+      [[ $# == 0 ]] || die "用法: sb nodes"
+      need_root
+      python3 "$LIB_DIR/config_gen.py" nodes --meta-dir "$SB_META_DIR" --conf-dir "$SB_CONF_DIR"
+      return ;;
     add)                cmd_add "$@" ;;
     change)             cmd_modify "$@" ;;
     info)               [[ $# -le 1 && "${1:-}" != -* ]] || die "用法: sb info [目录]"; cmd_links "$@"; return ;;
@@ -2400,7 +2673,7 @@ main() (
       system_action "$sub"
       return
       ;;
-    check)              [[ $# -eq 0 ]] || die "用法: sb check"; cmd_audit; return ;;
+    check)              [[ $# == 0 || ( $# == 1 && "$1" == --probe ) ]] || die "用法: sb check [--probe]"; cmd_audit "$@"; return ;;
     update)             cmd_update "$@" ;;
     rebuild)
       [[ $# -eq 0 ]] || die "用法: sb rebuild"
